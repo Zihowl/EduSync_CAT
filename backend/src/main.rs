@@ -13,12 +13,12 @@ use backend::adapters::{
 };
 use argon2::{password_hash::SaltString, Argon2, PasswordHasher};
 use async_graphql::http::{playground_source, GraphQLPlaygroundConfig};
-use async_graphql_axum::{GraphQLRequest, GraphQLResponse, GraphQLSubscription};
+use async_graphql_axum::{GraphQLProtocol, GraphQLRequest, GraphQLResponse, GraphQLWebSocket};
 use axum::{
-    extract::{DefaultBodyLimit, State},
-    http::{HeaderValue, StatusCode},
+    extract::{ws::WebSocketUpgrade, DefaultBodyLimit, State},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse},
-    routing::{get, get_service, post},
+    routing::{get, post},
     Extension, Json, Router,
 };
 use backend::config::AppConfig;
@@ -259,7 +259,8 @@ async fn main() -> anyhow::Result<()> {
         .data(collaboration_service.clone())
         .data(config.clone())
         .data(realtime.clone())
-        .data(auth_cache.clone());
+        .data(auth_cache.clone())
+        .data(user_repo.clone());
     if !config.enable_graphql_playground {
         schema_builder = schema_builder.disable_introspection();
     }
@@ -299,10 +300,7 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/health", get(health_handler))
         .merge(graphql_routes)
-        .route(
-            "/graphql/ws",
-            get_service(GraphQLSubscription::new(state.schema.clone())),
-        )
+        .route("/graphql/ws", get(graphql_ws_handler))
         .merge(upload_routes)
         .route("/api/public/schedules", get(public_schedules))
         .layer(Extension(config.clone()))
@@ -388,6 +386,97 @@ async fn graphql_handler(
     }
 
     state.schema.execute(request).await.into()
+}
+
+fn parse_ws_authorization(
+    value: &serde_json::Value,
+) -> Result<Option<&str>, async_graphql::Error> {
+    if value.is_null() {
+        // Payload ausente/null: conexión anónima permitida (solo Schedules).
+        return Ok(None);
+    }
+    let Some(map) = value.as_object() else {
+        return Err(async_graphql::Error::new("No autorizado"));
+    };
+    let Some(raw) = map.get("authorization").or_else(|| map.get("Authorization")) else {
+        // Clave ausente: conexión anónima permitida (solo Schedules).
+        return Ok(None);
+    };
+    let header = raw
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.starts_with("Bearer "))
+        .ok_or_else(|| async_graphql::Error::new("No autorizado"))?;
+    Ok(Some(header))
+}
+
+async fn graphql_ws_handler(
+    State(state): State<AppState>,
+    protocol: GraphQLProtocol,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let schema = state.schema.clone();
+    let config = state.config.clone();
+    let user_repo = state.user_repo.clone();
+    let auth_cache = state.auth_cache.clone();
+
+    ws.protocols(async_graphql::http::ALL_WEBSOCKET_PROTOCOLS)
+        .on_upgrade(move |socket| {
+            GraphQLWebSocket::new(socket, schema, protocol)
+                .on_connection_init(move |value: serde_json::Value| {
+                    let config = config.clone();
+                    let user_repo = user_repo.clone();
+                    let auth_cache = auth_cache.clone();
+                    async move {
+                        let raw_auth = parse_ws_authorization(&value)?;
+
+                        let mut data = async_graphql::Data::default();
+                        let Some(auth_header) = raw_auth else {
+                            // Conexión anónima (p. ej. kiosko público): solo recibirá Schedules.
+                            data.insert(backend::adapters::graphql::realtime::WsViewer {
+                                user: None,
+                                token_exp: None,
+                            });
+                            return Ok(data);
+                        };
+
+                        let token_str = auth_header
+                            .strip_prefix("Bearer ")
+                            .ok_or_else(|| async_graphql::Error::new("No autorizado"))?;
+                        let claims = backend::adapters::auth::jwt::decode_jwt(
+                            token_str,
+                            &config.jwt_secret,
+                        )
+                        .map_err(|_| async_graphql::Error::new("No autorizado"))?;
+
+                        let mut headers = HeaderMap::new();
+                        let header_value = HeaderValue::from_str(auth_header)
+                            .map_err(|_| async_graphql::Error::new("No autorizado"))?;
+                        headers.insert(axum::http::header::AUTHORIZATION, header_value);
+
+                        let auth_user = read_active_auth_user_from_headers(
+                            &headers,
+                            &config,
+                            user_repo,
+                            Some(&auth_cache),
+                        )
+                        .await
+                        .ok_or_else(|| async_graphql::Error::new("No autorizado"))?;
+
+                        if auth_user.is_credential_change_only() {
+                            return Err(async_graphql::Error::new("Acceso denegado"));
+                        }
+
+                        data.insert(backend::adapters::graphql::realtime::WsViewer {
+                            user: Some(auth_user.clone()),
+                            token_exp: Some(claims.exp),
+                        });
+                        data.insert(auth_user);
+                        Ok(data)
+                    }
+                })
+                .serve()
+        })
 }
 
 async fn graphql_playground(Extension(config): Extension<Arc<AppConfig>>) -> impl IntoResponse {
@@ -647,5 +736,24 @@ mod tests {
             .to_str()
             .unwrap();
         assert_eq!(off_csp, "default-src 'self'; frame-ancestors 'none'");
+    }
+
+    #[test]
+    fn parse_ws_authorization_rejects_malformed_and_allows_absent() {
+        assert_eq!(parse_ws_authorization(&serde_json::json!(null)).unwrap(), None);
+        assert_eq!(parse_ws_authorization(&serde_json::json!({})).unwrap(), None);
+        assert_eq!(
+            parse_ws_authorization(&serde_json::json!({ "authorization": "Bearer abc" })).unwrap(),
+            Some("Bearer abc")
+        );
+        assert!(parse_ws_authorization(&serde_json::json!("abc")).is_err());
+        assert!(parse_ws_authorization(&serde_json::json!(42)).is_err());
+        assert!(parse_ws_authorization(&serde_json::json!([])).is_err());
+        assert!(parse_ws_authorization(&serde_json::json!({ "authorization": null })).is_err());
+        assert!(parse_ws_authorization(&serde_json::json!({ "authorization": "" })).is_err());
+        assert!(parse_ws_authorization(&serde_json::json!({ "authorization": 123 })).is_err());
+        assert!(
+            parse_ws_authorization(&serde_json::json!({ "Authorization": "Basic xyz" })).is_err()
+        );
     }
 }

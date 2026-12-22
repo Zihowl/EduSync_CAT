@@ -28,6 +28,8 @@ export class RealtimeSyncService {
     private socket: WebSocket | null = null;
     private reconnectAttempt = 0;
     private reconnectTimer: number | null = null;
+    private manuallyDisconnected = false;
+    private authRejected = false;
     private readonly subscriptionId = 'realtime-events';
     private readonly query = 'subscription RealtimeEvents { RealtimeEvents { scopes } }';
 
@@ -57,8 +59,12 @@ export class RealtimeSyncService {
         return revision;
     }
 
-    private connect(): void {
+    connect(): void {
         if (typeof window === 'undefined') {
+            return;
+        }
+
+        if (this.authRejected) {
             return;
         }
 
@@ -66,6 +72,7 @@ export class RealtimeSyncService {
             return;
         }
 
+        this.manuallyDisconnected = false;
         this.clearReconnectTimer();
         this.socket = new WebSocket(this.buildWebSocketUrl(), ['graphql-transport-ws', 'graphql-ws']);
         this.socket.addEventListener('open', this.handleOpen);
@@ -74,9 +81,44 @@ export class RealtimeSyncService {
         this.socket.addEventListener('error', this.handleError);
     }
 
+    disconnect(): void {
+        this.manuallyDisconnected = true;
+        this.reconnectAttempt = 0;
+        this.clearReconnectTimer();
+        this.closeSocket();
+    }
+
+    private closeSocket(): void {
+        if (this.socket) {
+            const old = this.socket;
+            this.socket = null;
+            old.removeEventListener('open', this.handleOpen);
+            old.removeEventListener('message', this.handleMessage);
+            old.removeEventListener('close', this.handleClose);
+            old.removeEventListener('error', this.handleError);
+            if (old.readyState === WebSocket.OPEN || old.readyState === WebSocket.CONNECTING) {
+                old.close();
+            }
+        }
+    }
+
+    reconnect(): void {
+        this.authRejected = false;
+        this.disconnect();
+        this.connect();
+    }
+
     private readonly handleOpen = (): void => {
         this.reconnectAttempt = 0;
-        this.sendJson({ type: 'connection_init' });
+        const token = typeof window !== 'undefined' ? localStorage.getItem('auth_token') : null;
+        if (token) {
+            this.sendJson({
+                type: 'connection_init',
+                payload: { authorization: `Bearer ${token}` },
+            });
+        } else {
+            this.sendJson({ type: 'connection_init' });
+        }
     };
 
     private readonly handleMessage = (event: MessageEvent<string>): void => {
@@ -100,6 +142,19 @@ export class RealtimeSyncService {
             case 'ping':
                 this.sendJson({ type: 'pong', payload: message?.payload });
                 break;
+            case 'connection_error':
+                this.authRejected = true;
+                this.disconnect();
+                break;
+            case 'complete':
+                // El servidor terminó la suscripción (p. ej. fallo transitorio o
+                // revocación). Reintentar conservando el backoff acumulado: si la
+                // sesión está revocada, el siguiente connection_init la rechazará.
+                this.closeSocket();
+                this.clearReconnectTimer();
+                this.manuallyDisconnected = false;
+                this.scheduleReconnect();
+                break;
             case 'error':
                 console.error('Error de suscripción realtime:', message);
                 break;
@@ -108,9 +163,18 @@ export class RealtimeSyncService {
         }
     };
 
-    private readonly handleClose = (): void => {
+    private readonly handleClose = (event: CloseEvent): void => {
         this.socket = null;
-        this.scheduleReconnect();
+        // En graphql-transport-ws, un fallo en on_connection_init responde con
+        // Close(1002, "No autorizado" | "Acceso denegado") en lugar de connection_error.
+        // Validar también el motivo evita bloquear reconexiones por otros errores 1002.
+        if (event.reason === 'No autorizado' || event.reason === 'Acceso denegado') {
+            this.authRejected = true;
+            return;
+        }
+        if (!this.manuallyDisconnected && !this.authRejected) {
+            this.scheduleReconnect();
+        }
     };
 
     private readonly handleError = (): void => {

@@ -525,10 +525,20 @@ impl AuthService {
             })?
             .to_string();
 
+        // Consumo atómico del token para evitar carreras (TOCTOU) en peticiones concurrentes.
+        let consumed_email = reset_repo
+            .consume_verified(token)
+            .await?
+            .ok_or_else(|| DomainError::BadRequest("Código incorrecto o expirado".to_string()))?;
+        if consumed_email != entry.email {
+            return Err(DomainError::BadRequest(
+                "Código incorrecto o expirado".to_string(),
+            ));
+        }
+
         self.repo
             .update_credentials(user.id, &user.email, &new_password_hash, false)
             .await?;
-        reset_repo.delete(entry.id).await.ok();
 
         Ok(user.id)
     }

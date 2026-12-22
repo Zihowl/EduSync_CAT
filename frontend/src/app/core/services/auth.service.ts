@@ -285,6 +285,7 @@ export class AuthService {
             this.refreshTokenSignal.set(token.refreshToken || null);
             this.tokenExpirySignal.set(token.expiresAt);
             this.startSessionRevalidationTimer();
+            this.realtimeSync.reconnect();
         } catch {
             this.clearSession();
         }
@@ -292,6 +293,7 @@ export class AuthService {
 
     private clearSession(): void {
         this.stopSessionRevalidationTimer();
+        this.realtimeSync.disconnect();
 
         localStorage.removeItem(this.TOKEN_KEY);
         localStorage.removeItem(this.REFRESH_TOKEN_KEY);
