@@ -391,8 +391,12 @@ async fn graphql_handler(
 fn parse_ws_authorization(
     value: &serde_json::Value,
 ) -> Result<Option<&str>, async_graphql::Error> {
-    let Some(map) = value.as_object() else {
+    if value.is_null() {
+        // Payload ausente/null: conexión anónima permitida (solo Schedules).
         return Ok(None);
+    }
+    let Some(map) = value.as_object() else {
+        return Err(async_graphql::Error::new("No autorizado"));
     };
     let Some(raw) = map.get("authorization").or_else(|| map.get("Authorization")) else {
         // Clave ausente: conexión anónima permitida (solo Schedules).
@@ -736,11 +740,15 @@ mod tests {
 
     #[test]
     fn parse_ws_authorization_rejects_malformed_and_allows_absent() {
+        assert_eq!(parse_ws_authorization(&serde_json::json!(null)).unwrap(), None);
         assert_eq!(parse_ws_authorization(&serde_json::json!({})).unwrap(), None);
         assert_eq!(
             parse_ws_authorization(&serde_json::json!({ "authorization": "Bearer abc" })).unwrap(),
             Some("Bearer abc")
         );
+        assert!(parse_ws_authorization(&serde_json::json!("abc")).is_err());
+        assert!(parse_ws_authorization(&serde_json::json!(42)).is_err());
+        assert!(parse_ws_authorization(&serde_json::json!([])).is_err());
         assert!(parse_ws_authorization(&serde_json::json!({ "authorization": null })).is_err());
         assert!(parse_ws_authorization(&serde_json::json!({ "authorization": "" })).is_err());
         assert!(parse_ws_authorization(&serde_json::json!({ "authorization": 123 })).is_err());

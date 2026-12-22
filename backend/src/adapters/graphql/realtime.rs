@@ -217,7 +217,8 @@ async fn revalidate_viewer(
         return true;
     };
     let Some(repo) = user_repo else {
-        return true;
+        // Fail-closed: un viewer autenticado sin repositorio no puede revalidarse.
+        return false;
     };
 
     let fresh = match auth_cache {
@@ -321,5 +322,99 @@ mod tests {
 
         let super_admin = filter_scopes_for_viewer(&all, Some(&make_user("SUPER_ADMIN")));
         assert_eq!(super_admin.len(), all.len());
+    }
+
+    #[tokio::test]
+    async fn revalidate_viewer_is_fail_closed_and_handles_expiry_revocation_and_role_update() {
+        use crate::domain::errors::DomainError;
+        use crate::domain::models::user::UserRole;
+        use async_trait::async_trait;
+
+        struct StubUserRepo {
+            user: Option<User>,
+        }
+        #[async_trait]
+        impl UserRepository for StubUserRepo {
+            async fn find_all(&self) -> Result<Vec<User>, DomainError> { Ok(vec![]) }
+            async fn find_by_id(&self, _: Uuid) -> Result<Option<User>, DomainError> { Ok(self.user.clone()) }
+            async fn find_by_email(&self, _: &str) -> Result<Option<User>, DomainError> { Ok(None) }
+            async fn find_by_username(&self, _: &str) -> Result<Option<User>, DomainError> { Ok(None) }
+            async fn create_admin(&self, _: &str, _: &str, _: &str, _: &str, _: bool) -> Result<User, DomainError> { Err(DomainError::Internal("unused".into())) }
+            async fn create_user_with_role(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> Result<User, DomainError> { Err(DomainError::Internal("unused".into())) }
+            async fn increment_failed_login_attempts(&self, _: Uuid) -> Result<(), DomainError> { Ok(()) }
+            async fn reset_failed_login_attempts(&self, _: Uuid) -> Result<(), DomainError> { Ok(()) }
+            async fn set_lockout_until(&self, _: Uuid, _: Option<chrono::DateTime<Utc>>) -> Result<(), DomainError> { Ok(()) }
+            async fn set_is_active(&self, _: Uuid, _: bool) -> Result<User, DomainError> { Err(DomainError::Internal("unused".into())) }
+            async fn update_credentials(&self, _: Uuid, _: &str, _: &str, _: bool) -> Result<User, DomainError> { Err(DomainError::Internal("unused".into())) }
+        }
+
+        let user_id = Uuid::new_v4();
+        let future_exp = Utc::now().timestamp() + 3600;
+        let past_exp = Utc::now().timestamp() - 1;
+
+        // 1) Sin UserRepository -> fail-closed
+        let mut no_repo = WsViewer {
+            user: Some(make_user("STUDENT")),
+            token_exp: Some(future_exp),
+        };
+        assert!(!revalidate_viewer(&mut no_repo, None, None).await);
+
+        // 2) Token expirado -> rechazado
+        let mut expired = WsViewer {
+            user: Some(make_user("STUDENT")),
+            token_exp: Some(past_exp),
+        };
+        let ok_repo: Arc<dyn UserRepository> = Arc::new(StubUserRepo { user: None });
+        assert!(!revalidate_viewer(&mut expired, Some(&ok_repo), None).await);
+
+        // 3) token_version revocado -> rechazado
+        let revoked_user = User {
+            id: user_id,
+            email: "u@example.com".into(),
+            username: "u".into(),
+            full_name: "U".into(),
+            password_hash: "h".into(),
+            role: UserRole::Student,
+            is_active: true,
+            is_temp_password: false,
+            failed_login_attempts: 0,
+            lockout_until: None,
+            tokens_invalid_before: None,
+            token_version: 2,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let rev_repo: Arc<dyn UserRepository> = Arc::new(StubUserRepo { user: Some(revoked_user.clone()) });
+        let mut rev_viewer = WsViewer {
+            user: Some(AuthUser {
+                user_id,
+                email: "u@example.com".into(),
+                role: "STUDENT".into(),
+                scope: None,
+                issued_at: 1,
+                token_version: 1,
+            }),
+            token_exp: Some(future_exp),
+        };
+        assert!(!revalidate_viewer(&mut rev_viewer, Some(&rev_repo), None).await);
+
+        // 4) Usuario activo con cambio de rol -> aceptado y rol actualizado
+        let mut promoted = revoked_user;
+        promoted.role = UserRole::Teacher;
+        promoted.token_version = 1;
+        let role_repo: Arc<dyn UserRepository> = Arc::new(StubUserRepo { user: Some(promoted) });
+        let mut role_viewer = WsViewer {
+            user: Some(AuthUser {
+                user_id,
+                email: "u@example.com".into(),
+                role: "STUDENT".into(),
+                scope: None,
+                issued_at: 1,
+                token_version: 1,
+            }),
+            token_exp: Some(future_exp),
+        };
+        assert!(revalidate_viewer(&mut role_viewer, Some(&role_repo), None).await);
+        assert_eq!(role_viewer.user.unwrap().role, "TEACHER");
     }
 }
