@@ -304,7 +304,6 @@ impl UserRepository for PgUserRepository {
         let row = sqlx::query_as::<_, UserRow>(&format!(
             "UPDATE users
              SET role = $2::user_role,
-                 token_version = token_version + 1,
                  updated_at = NOW()
              WHERE id = $1
              RETURNING {USER_COLUMNS}"

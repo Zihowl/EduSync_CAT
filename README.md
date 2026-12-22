@@ -227,7 +227,8 @@ cargo test
 
 * **Políticas de Plataforma:** Separación criptográfica estricta de roles: las credenciales administrativas solo son válidas para la plataforma web **CAT**, mientras que los accesos de estudiantes y profesores están delegados a la aplicación móvil **DOG**.
 * **Contraseñas Resistentes:** Algoritmo de hashing **Argon2id** con salting aleatorio criptográfico por usuario.
-* **Control de Revocación de Sesiones:** El campo `tokens_invalid_before` garantiza que el cambio de contraseña o restablecimiento forzado invalide de inmediato cualquier JWT emitido con anterioridad.
+* **Control de Revocación de Sesiones:** El contador `token_version` en `users` (validado contra el claim `tv` del JWT) garantiza que el cambio de contraseña, desactivación o restablecimiento forzado invalide de inmediato cualquier token anterior, incluso dentro del mismo segundo. Los tokens legados sin `tv` se deserializan a `0` y quedan rechazados.
+* **Playground e Introspección:** Deshabilitados por defecto en producción; se habilitan explícitamente con `ENABLE_GRAPHQL_PLAYGROUND=true`.
 * **Caché Protegido en Memoria:** Validación de sesión en RAM mediante `AuthUserCache` con TTL automático para proteger la base de datos contra ataques de denegación de servicio por consultas repetitivas.
 
 ---

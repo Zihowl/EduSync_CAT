@@ -470,4 +470,63 @@ mod tests {
         .await
         .is_some());
     }
+
+    #[tokio::test]
+    async fn legacy_jwt_without_tv_is_rejected() {
+        use jsonwebtoken::{encode, EncodingKey, Header};
+        #[derive(serde::Serialize)]
+        struct LegacyClaims {
+            sub: String,
+            email: String,
+            role: String,
+            exp: i64,
+            iat: i64,
+        }
+
+        let config = test_config();
+        let user_id = Uuid::new_v4();
+        let now_ts = Utc::now().timestamp();
+        let user = User {
+            id: user_id,
+            email: "user@example.com".into(),
+            username: "user".into(),
+            full_name: "User".into(),
+            password_hash: "hash".into(),
+            role: UserRole::Student,
+            is_active: true,
+            is_temp_password: false,
+            failed_login_attempts: 0,
+            lockout_until: None,
+            tokens_invalid_before: Some(Utc::now()),
+            token_version: 1,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let repo: Arc<dyn UserRepository> = Arc::new(FakeUserRepo {
+            user: Mutex::new(user),
+        });
+        let cache = Arc::new(AuthUserCache::new());
+
+        let legacy_token = encode(
+            &Header::default(),
+            &LegacyClaims {
+                sub: user_id.to_string(),
+                email: "user@example.com".into(),
+                role: "STUDENT".into(),
+                exp: now_ts + 3600,
+                iat: now_ts,
+            },
+            &EncodingKey::from_secret(config.jwt_secret.as_bytes()),
+        )
+        .unwrap();
+
+        assert!(read_active_auth_user_from_headers(
+            &bearer_headers(&legacy_token),
+            &config,
+            repo,
+            Some(&cache)
+        )
+        .await
+        .is_none());
+    }
 }

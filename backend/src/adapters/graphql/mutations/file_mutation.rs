@@ -31,12 +31,10 @@ impl FileMutation {
         input: UploadFileInput,
     ) -> async_graphql::Result<UserFileType> {
         let user = require_auth(ctx)?;
-        let file_uuid = input.file_uuid.trim();
-        if Uuid::parse_str(file_uuid).is_err() {
-            return Err(async_graphql::Error::new(
-                "El identificador del archivo debe ser un UUID válido",
-            ));
-        }
+        let parsed_uuid = Uuid::parse_str(input.file_uuid.trim()).map_err(|_| {
+            async_graphql::Error::new("El identificador del archivo debe ser un UUID válido")
+        })?;
+        let file_uuid = parsed_uuid.to_string();
         if input.file_name.chars().count() > MAX_USER_FILE_NAME_CHARS {
             return Err(async_graphql::Error::new(
                 "El nombre del archivo excede el máximo permitido (255 caracteres)",
@@ -55,10 +53,14 @@ impl FileMutation {
         }
         let repo = ctx.data::<Arc<dyn UserFileRepository>>()?;
         let existing = repo
-            .find(user.user_id, file_uuid)
+            .find(user.user_id, &file_uuid)
             .await
             .map_err(to_gql_error)?;
-        if existing.is_none() {
+        let is_new_or_resurrected = existing
+            .as_ref()
+            .map(|f| f.deleted_at.is_some())
+            .unwrap_or(true);
+        if is_new_or_resurrected {
             let active_count = repo
                 .count_active_for_user(user.user_id)
                 .await
@@ -72,7 +74,7 @@ impl FileMutation {
         let encrypted_size = input.ciphertext.len() as i64;
         repo.upsert(
             user.user_id,
-            file_uuid,
+            &file_uuid,
             &input.ciphertext,
             &input.file_name,
             input.file_size,
@@ -188,5 +190,90 @@ mod tests {
         let json = res.data.into_json().unwrap();
         assert_eq!(json["uploadUserFile"]["fileSize"], 3);
         assert_eq!(json["uploadUserFile"]["encryptedSize"], 8);
+    }
+
+    struct FullQuotaTombstoneRepo {
+        tombstone: UserFile,
+    }
+    #[async_trait]
+    impl UserFileRepository for FullQuotaTombstoneRepo {
+        async fn upsert(
+            &self,
+            user_id: Uuid,
+            file_uuid: &str,
+            ciphertext: &str,
+            file_name: &str,
+            file_size: i64,
+            encrypted_size: i64,
+        ) -> Result<UserFile, DomainError> {
+            Ok(UserFile {
+                user_id,
+                file_uuid: file_uuid.to_string(),
+                ciphertext: ciphertext.to_string(),
+                file_name: file_name.to_string(),
+                file_size,
+                encrypted_size,
+                updated_at: chrono::Utc::now(),
+                deleted_at: None,
+            })
+        }
+        async fn count_active_for_user(&self, _user_id: Uuid) -> Result<i64, DomainError> {
+            Ok(MAX_USER_FILES_PER_USER)
+        }
+        async fn soft_delete(&self, _user_id: Uuid, _file_uuid: &str) -> Result<bool, DomainError> {
+            Ok(true)
+        }
+        async fn list_for_user(&self, _user_id: Uuid) -> Result<Vec<UserFile>, DomainError> {
+            Ok(vec![])
+        }
+        async fn find(
+            &self,
+            _user_id: Uuid,
+            file_uuid: &str,
+        ) -> Result<Option<UserFile>, DomainError> {
+            Ok((self.tombstone.file_uuid == file_uuid).then(|| self.tombstone.clone()))
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_user_file_enforces_quota_on_tombstone_and_canonicalizes_uuid() {
+        let user_id = Uuid::new_v4();
+        let file_uuid = Uuid::new_v4();
+        let repo: Arc<dyn UserFileRepository> = Arc::new(FullQuotaTombstoneRepo {
+            tombstone: UserFile {
+                user_id,
+                file_uuid: file_uuid.to_string(),
+                ciphertext: "AAAA".into(),
+                file_name: "old.pdf".into(),
+                file_size: 3,
+                encrypted_size: 4,
+                updated_at: chrono::Utc::now(),
+                deleted_at: Some(chrono::Utc::now()),
+            },
+        });
+        let schema = Schema::build(DummyQuery, FileMutation::default(), EmptySubscription)
+            .data(repo)
+            .finish();
+        let user = AuthUser {
+            user_id,
+            email: "u@example.com".into(),
+            role: "STUDENT".into(),
+            scope: None,
+            issued_at: 1,
+            token_version: 1,
+        };
+
+        // Envía el mismo UUID sin guiones y en mayúsculas: debe canonizarse,
+        // detectar el tombstone existente y bloquear la reactivación por cuota llena.
+        let simple_upper = file_uuid.simple().to_string().to_uppercase();
+        let req = Request::new(format!(
+            r#"mutation {{ uploadUserFile(input: {{ fileUuid: "{simple_upper}", ciphertext: "BBBB", fileName: "new.pdf", fileSize: 3 }}) {{ fileUuid }} }}"#
+        ))
+        .data(user);
+        let res = schema.execute(req).await;
+        assert!(res
+            .errors
+            .iter()
+            .any(|e| e.message.contains("límite máximo de archivos")));
     }
 }

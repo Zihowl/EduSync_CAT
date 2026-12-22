@@ -51,12 +51,13 @@ pub struct Claims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     /// Versión de sesión del usuario (`users.token_version`) para revocación exacta.
+    /// Los tokens legados sin `tv` se deserializan a `0` para quedar rechazados.
     #[serde(default = "default_token_version")]
     pub tv: i32,
 }
 
 fn default_token_version() -> i32 {
-    1
+    0
 }
 
 /// Alcance del token de un solo propósito que permite únicamente la mutation
