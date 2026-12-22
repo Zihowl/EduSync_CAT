@@ -326,6 +326,8 @@ mod tests {
 
     fn test_config() -> AppConfig {
         AppConfig {
+            app_env: "test".into(),
+            allow_test_emails: false,
             app_host: "127.0.0.1".into(),
             app_port: 3000,
             database_url: String::new(),
@@ -335,9 +337,6 @@ mod tests {
             brevo_api_key: String::new(),
             brevo_sender_email: String::new(),
             brevo_sender_name: String::new(),
-            genesis_super_admin_email: String::new(),
-            genesis_super_admin_password: String::new(),
-            genesis_super_admin_name: String::new(),
             fcm_service_account_path: String::new(),
             fcm_project_id: String::new(),
             db_max_connections: 1,

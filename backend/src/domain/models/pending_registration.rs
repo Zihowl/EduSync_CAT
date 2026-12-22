@@ -12,5 +12,6 @@ pub struct PendingRegistration {
     pub verification_code: String,
     pub expires_at: DateTime<Utc>,
     pub attempts: i32,
+    pub is_dummy: bool,
     pub created_at: DateTime<Utc>,
 }

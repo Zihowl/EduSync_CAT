@@ -90,9 +90,11 @@ fn is_valid_email(email: &str) -> bool {
 fn generate_verification_code() -> String {
     use rand::RngExt;
     let mut rng = rand::rng();
-    let n: u32 = rng.random_range(0..1_000_000);
-    format!("{:06}", n)
+    let n: u32 = rng.random_range(0..100_000_000);
+    format!("{:08}", n)
 }
+
+const OTP_RESEND_COOLDOWN_SECS: i64 = 60;
 
 fn password_meets_complexity(password: &str) -> bool {
     let mut categories = 0;
@@ -245,9 +247,84 @@ impl AuthService {
             )));
         }
 
-        if self.repo.find_by_email(&email).await?.is_some() {
-            return Err(DomainError::Conflict(
-                "El correo ya está registrado".to_string(),
+        // Hashear siempre antes de comprobar existencia/cooldown para igualar la
+        // latencia observable (mitigación de timing side-channel).
+        let mut rng = OsRng;
+        let password_hash = Argon2::default()
+            .hash_password(password.as_bytes(), &SaltString::generate(&mut rng))
+            .map_err(|e| {
+                DomainError::Internal(format!("No se pudo generar el hash de la contraseña: {e}"))
+            })?
+            .to_string();
+
+        let is_dummy = self.repo.find_by_email(&email).await?.is_some();
+        let code = generate_verification_code();
+        let token = uuid::Uuid::new_v4();
+        let expires_at = Utc::now() + Duration::minutes(10);
+
+        let (entry, rotated) = pending
+            .upsert_with_cooldown(
+                &email,
+                &resolved_full_name,
+                &username,
+                &password_hash,
+                token,
+                &code,
+                expires_at,
+                is_dummy,
+                OTP_RESEND_COOLDOWN_SECS,
+            )
+            .await?;
+
+        if rotated && !is_dummy {
+            let message = EmailMessage {
+                to_email: email.clone(),
+                to_name: None,
+                subject: "Código de verificación EduSync".to_string(),
+                text_content: format!(
+                    "Tu código de verificación es: {code}\nExpira en 10 minutos."
+                ),
+                html_content: Some(format!(
+                    "<p>Tu código de verificación es: <strong>{code}</strong></p><p>Expira en 10 minutos.</p>"
+                )),
+            };
+            let mailer = mailer.clone();
+            tokio::spawn(async move {
+                if let Err(err) = mailer.send(message).await {
+                    tracing::warn!(error = %err, "No se pudo enviar el correo de verificación");
+                }
+            });
+        }
+
+        Ok((entry.verification_token, entry.expires_at))
+    }
+
+    pub async fn verify_email(
+        &self,
+        verification_token: &str,
+        code: &str,
+        username: &str,
+        password: &str,
+        password_confirmation: &str,
+    ) -> Result<LoginResult, DomainError> {
+        let pending_repo = self.pending_repo.as_ref().ok_or_else(|| {
+            DomainError::Internal("Verificación no disponible: dependencias no configuradas".into())
+        })?;
+
+        let token = uuid::Uuid::parse_str(verification_token.trim())
+            .map_err(|_| DomainError::BadRequest("Código incorrecto o expirado".to_string()))?;
+
+        // Validar credenciales enviadas por quien demuestra control del buzón
+        // (nunca usar username/password pre-sembrados en pending_registrations).
+        let username = crate::domain::validation::normalize_username(username)?;
+        if password != password_confirmation {
+            return Err(DomainError::BadRequest(
+                "Las contraseñas no coinciden".to_string(),
+            ));
+        }
+        if password.len() < 8 || !password_meets_complexity(password) {
+            return Err(DomainError::BadRequest(
+                "La contraseña no cumple los criterios".to_string(),
             ));
         }
 
@@ -259,102 +336,16 @@ impl AuthService {
             })?
             .to_string();
 
-        let code = generate_verification_code();
-        let token = uuid::Uuid::new_v4();
-        let expires_at = Utc::now() + Duration::minutes(10);
-
-        pending
-            .upsert(
-                &email,
-                &resolved_full_name,
-                &username,
-                &password_hash,
-                token,
-                &code,
-                expires_at,
-            )
+        let user = pending_repo
+            .verify_and_create_user_atomically(token, code, &username, &password_hash)
             .await?;
-
-        let message = EmailMessage {
-            to_email: email.clone(),
-            to_name: None,
-            subject: "Código de verificación EduSync".to_string(),
-            text_content: format!(
-                "Tu código de verificación es: {code}\nExpira en 10 minutos."
-            ),
-            html_content: Some(format!(
-                "<p>Tu código de verificación es: <strong>{code}</strong></p><p>Expira en 10 minutos.</p>"
-            )),
-        };
-        if let Err(err) = mailer.send(message).await {
-            tracing::warn!(error = %err, "No se pudo enviar el correo de verificación");
-        }
-
-        Ok((token, expires_at))
-    }
-
-    pub async fn verify_email(
-        &self,
-        verification_token: &str,
-        code: &str,
-    ) -> Result<LoginResult, DomainError> {
-        let pending_repo = self.pending_repo.as_ref().ok_or_else(|| {
-            DomainError::Internal("Verificación no disponible: dependencias no configuradas".into())
-        })?;
-        let teacher_repo = self.teacher_repo.as_ref().ok_or_else(|| {
-            DomainError::Internal("Verificación no disponible: dependencias no configuradas".into())
-        })?;
-
-        let token = uuid::Uuid::parse_str(verification_token.trim())
-            .map_err(|_| DomainError::BadRequest("Código incorrecto o expirado".to_string()))?;
-        let entry = pending_repo
-            .find_by_token(token)
-            .await?
-            .ok_or_else(|| {
-                DomainError::BadRequest("Código incorrecto o expirado".to_string())
-            })?;
-
-        if entry.expires_at <= Utc::now() {
-            pending_repo.delete(entry.id).await.ok();
-            return Err(DomainError::BadRequest(
-                "Código incorrecto o expirado".to_string(),
-            ));
-        }
-
-        if entry.verification_code != code.trim() {
-            let attempts = pending_repo.increment_attempts(entry.id).await?;
-            if attempts >= 5 {
-                pending_repo.delete(entry.id).await.ok();
-            }
-            return Err(DomainError::BadRequest(
-                "Código incorrecto o expirado".to_string(),
-            ));
-        }
-
-        let role = if teacher_repo.find_by_email(&entry.email).await?.is_some() {
-            UserRole::Teacher
-        } else {
-            UserRole::Student
-        };
-
-        let user = self
-            .repo
-            .create_user_with_role(
-                &entry.email,
-                &entry.username,
-                &entry.full_name,
-                &entry.password_hash,
-                role.as_str(),
-            )
-            .await?;
-        pending_repo.delete(entry.id).await.ok();
 
         self.login(user)
     }
 
     /// Solicita el restablecimiento de contraseña: verifica que el correo
-    /// exista (RQNF-APP-13), genera un código de 6 dígitos con expiración de
-    /// 10 minutos (RQNF-APP-14) y lo envía por correo.
+    /// exista (RQNF-APP-13), genera un código de 8 dígitos con expiración de
+    /// 10 minutos (RQNF-APP-14) y lo envía por correo en segundo plano.
     pub async fn request_password_reset(
         &self,
         email: &str,
@@ -377,38 +368,46 @@ impl AuthService {
             ));
         }
 
-        // RQNF-APP-13: el correo debe existir en la base de datos.
-        if self.repo.find_by_email(&email).await?.is_none() {
-            return Err(DomainError::NotFound(
-                "No existe una cuenta registrada con ese correo".to_string(),
-            ));
-        }
-
+        let is_dummy = self.repo.find_by_email(&email).await?.is_none();
         let code = generate_verification_code();
         let token = uuid::Uuid::new_v4();
         let expires_at = Utc::now() + Duration::minutes(10);
 
-        reset_repo.upsert(&email, token, &code, expires_at).await?;
+        let (entry, rotated) = reset_repo
+            .upsert_with_cooldown(
+                &email,
+                token,
+                &code,
+                expires_at,
+                is_dummy,
+                OTP_RESEND_COOLDOWN_SECS,
+            )
+            .await?;
 
-        let message = EmailMessage {
-            to_email: email.clone(),
-            to_name: None,
-            subject: "Restablecimiento de contraseña EduSync".to_string(),
-            text_content: format!(
-                "Tu código para restablecer la contraseña es: {code}\nExpira en 10 minutos."
-            ),
-            html_content: Some(format!(
-                "<p>Tu código para restablecer la contraseña es: <strong>{code}</strong></p><p>Expira en 10 minutos.</p>"
-            )),
-        };
-        if let Err(err) = mailer.send(message).await {
-            tracing::warn!(error = %err, "No se pudo enviar el correo de restablecimiento");
+        if rotated && !is_dummy {
+            let message = EmailMessage {
+                to_email: email.clone(),
+                to_name: None,
+                subject: "Restablecimiento de contraseña EduSync".to_string(),
+                text_content: format!(
+                    "Tu código para restablecer la contraseña es: {code}\nExpira en 10 minutos."
+                ),
+                html_content: Some(format!(
+                    "<p>Tu código para restablecer la contraseña es: <strong>{code}</strong></p><p>Expira en 10 minutos.</p>"
+                )),
+            };
+            let mailer = mailer.clone();
+            tokio::spawn(async move {
+                if let Err(err) = mailer.send(message).await {
+                    tracing::warn!(error = %err, "No se pudo enviar el correo de restablecimiento");
+                }
+            });
         }
 
-        Ok((token, expires_at))
+        Ok((entry.verification_token, entry.expires_at))
     }
 
-    /// Valida el código de 6 dígitos del restablecimiento (RQNF-APP-15) y, si
+    /// Valida el código de 8 dígitos del restablecimiento (RQNF-APP-15) y, si
     /// es correcto, marca la solicitud como verificada.
     pub async fn verify_password_reset_code(
         &self,
@@ -423,37 +422,20 @@ impl AuthService {
 
         let token = uuid::Uuid::parse_str(verification_token.trim())
             .map_err(|_| DomainError::BadRequest("Código incorrecto o expirado".to_string()))?;
-        let entry = reset_repo
-            .find_by_token(token)
+        reset_repo
+            .verify_code_atomically(token, code)
             .await?
             .ok_or_else(|| DomainError::BadRequest("Código incorrecto o expirado".to_string()))?;
-
-        if entry.expires_at <= Utc::now() {
-            reset_repo.delete(entry.id).await.ok();
-            return Err(DomainError::BadRequest(
-                "Código incorrecto o expirado".to_string(),
-            ));
-        }
-
-        if entry.verification_code != code.trim() {
-            let attempts = reset_repo.increment_attempts(entry.id).await?;
-            if attempts >= 5 {
-                reset_repo.delete(entry.id).await.ok();
-            }
-            return Err(DomainError::BadRequest(
-                "Código incorrecto o expirado".to_string(),
-            ));
-        }
-
-        reset_repo.mark_code_verified(entry.id).await?;
         Ok(())
     }
 
-    /// Completa el restablecimiento: exige que el código haya sido verificado,
-    /// valida la nueva contraseña (RQNF-APP-16/17/18) y la persiste.
+    /// Completa el restablecimiento: exige el código OTP de 8 dígitos junto con
+    /// el token verificado, valida la nueva contraseña y actualiza `users` +
+    /// elimina `password_resets` en una sola transacción atómica.
     pub async fn complete_password_reset(
         &self,
         verification_token: &str,
+        code: &str,
         new_password: &str,
         new_password_confirmation: &str,
     ) -> Result<uuid::Uuid, DomainError> {
@@ -471,13 +453,14 @@ impl AuthService {
             .ok_or_else(|| DomainError::BadRequest("Código incorrecto o expirado".to_string()))?;
 
         if entry.expires_at <= Utc::now() {
-            reset_repo.delete(entry.id).await.ok();
+            // No borrar fuera de transacción: upsert_with_cooldown conserva el id
+            // de la fila, así que un delete tardío podría eliminar una rotación reciente.
             return Err(DomainError::BadRequest(
                 "Código incorrecto o expirado".to_string(),
             ));
         }
 
-        if !entry.code_verified {
+        if entry.is_dummy || !entry.code_verified {
             return Err(DomainError::BadRequest(
                 "Debes verificar el código antes de cambiar la contraseña".to_string(),
             ));
@@ -525,19 +508,10 @@ impl AuthService {
             })?
             .to_string();
 
-        // Consumo atómico del token para evitar carreras (TOCTOU) en peticiones concurrentes.
-        let consumed_email = reset_repo
-            .consume_verified(token)
-            .await?
-            .ok_or_else(|| DomainError::BadRequest("Código incorrecto o expirado".to_string()))?;
-        if consumed_email != entry.email {
-            return Err(DomainError::BadRequest(
-                "Código incorrecto o expirado".to_string(),
-            ));
-        }
-
-        self.repo
-            .update_credentials(user.id, &user.email, &new_password_hash, false)
+        // Actualizar contraseña y borrar el token en una única transacción atómica
+        // verificando además el código OTP (cierra pre-hijacking y pérdida del token).
+        reset_repo
+            .complete_reset_atomically(token, code, user.id, &new_password_hash)
             .await?;
 
         Ok(user.id)
@@ -1282,6 +1256,8 @@ mod tests {
         );
 
         let config = AppConfig {
+            app_env: "test".to_string(),
+            allow_test_emails: false,
             app_host: "0.0.0.0".to_string(),
             app_port: 3000,
             database_url: "postgres://postgres:postgres@localhost:5432/edusync_db".to_string(),
@@ -1291,9 +1267,6 @@ mod tests {
             brevo_api_key: String::new(),
             brevo_sender_email: String::new(),
             brevo_sender_name: std::env::var("BREVO_SENDER_NAME").unwrap_or_default(),
-            genesis_super_admin_email: "superadmin@edusync.edu.mx".to_string(),
-            genesis_super_admin_password: "ChangeMe123!".to_string(),
-            genesis_super_admin_name: "Súper Administrador".to_string(),
             fcm_service_account_path: String::new(),
             fcm_project_id: String::new(),
             db_max_connections: 50,

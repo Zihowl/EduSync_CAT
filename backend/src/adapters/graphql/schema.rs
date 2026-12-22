@@ -1,4 +1,8 @@
-use async_graphql::{Error as GqlError, MergedObject, Schema};
+use async_graphql::{
+    extensions::{Extension, ExtensionContext, ExtensionFactory, NextParseQuery},
+    parser::types::{ExecutableDocument, OperationType},
+    Error as GqlError, MergedObject, Schema, ServerError, Variables,
+};
 
 use crate::domain::errors::DomainError;
 
@@ -69,6 +73,44 @@ pub fn to_gql_error(err: DomainError) -> GqlError {
     }
 }
 
+/// Marca el contexto de ejecución cuando una operación llega por `/graphql/ws`.
+pub struct WsOnlyConnection;
+
+/// Extensión que impide ejecutar `query` o `mutation` sobre `/graphql/ws`,
+/// permitiendo únicamente operaciones `subscription`. Esto cierra el bypass del
+/// rate limiting HTTP vía WebSocket.
+pub struct WsSubscriptionOnlyExtension;
+
+impl ExtensionFactory for WsSubscriptionOnlyExtension {
+    fn create(&self) -> std::sync::Arc<dyn Extension> {
+        std::sync::Arc::new(WsSubscriptionOnlyExtension)
+    }
+}
+
+#[async_trait::async_trait]
+impl Extension for WsSubscriptionOnlyExtension {
+    async fn parse_query(
+        &self,
+        ctx: &ExtensionContext<'_>,
+        query: &str,
+        variables: &Variables,
+        next: NextParseQuery<'_>,
+    ) -> async_graphql::ServerResult<ExecutableDocument> {
+        let doc = next.run(ctx, query, variables).await?;
+        if ctx.data_opt::<WsOnlyConnection>().is_some() {
+            for (_name, op) in doc.operations.iter() {
+                if op.node.ty != OperationType::Subscription {
+                    return Err(ServerError::new(
+                        "Solo se permiten subscripciones por WebSocket",
+                        None,
+                    ));
+                }
+            }
+        }
+        Ok(doc)
+    }
+}
+
 pub fn build_schema(
 ) -> async_graphql::SchemaBuilder<MergedQuery, MergedMutation, RealtimeSubscription> {
     Schema::build(
@@ -76,6 +118,7 @@ pub fn build_schema(
         MergedMutation::default(),
         RealtimeSubscription::default(),
     )
+    .extension(WsSubscriptionOnlyExtension)
     .limit_depth(12)
     .limit_complexity(200)
 }

@@ -26,8 +26,10 @@ impl UserQuery {
 
         let users = match roles {
             Some(role_strs) if !role_strs.is_empty() => {
-                let parsed: Vec<UserRole> =
-                    role_strs.iter().map(|r| UserRole::from_str(r)).collect();
+                let parsed: Vec<UserRole> = role_strs
+                    .iter()
+                    .map(|r| UserRole::from_str(r).map_err(|e| GqlError::new(e)))
+                    .collect::<Result<Vec<_>, _>>()?;
                 svc.find_by_roles(&parsed).await
             }
             _ => svc.find_all().await,

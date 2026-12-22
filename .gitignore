@@ -9,6 +9,7 @@ build/
 # Entorno y Secretos
 .env
 *.env
+genesis_credentials.tmp
 .DS_Store
 
 # Docker y Datos de BD

@@ -20,12 +20,13 @@ impl UserRole {
         }
     }
 
-    pub fn from_str(value: &str) -> Self {
-        match value {
-            "SUPER_ADMIN" => Self::SuperAdmin,
-            "STUDENT" => Self::Student,
-            "TEACHER" => Self::Teacher,
-            _ => Self::AdminHorarios,
+    pub fn from_str(value: &str) -> Result<Self, String> {
+        match value.trim() {
+            "SUPER_ADMIN" => Ok(Self::SuperAdmin),
+            "ADMIN_HORARIOS" => Ok(Self::AdminHorarios),
+            "STUDENT" => Ok(Self::Student),
+            "TEACHER" => Ok(Self::Teacher),
+            other => Err(format!("Rol de usuario desconocido: {other}")),
         }
     }
 

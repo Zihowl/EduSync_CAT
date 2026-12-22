@@ -42,15 +42,19 @@ struct UserRow {
     updated_at: DateTime<Utc>,
 }
 
-impl From<UserRow> for User {
-    fn from(v: UserRow) -> Self {
-        Self {
+impl TryFrom<UserRow> for User {
+    type Error = DomainError;
+
+    fn try_from(v: UserRow) -> Result<Self, Self::Error> {
+        let role = UserRole::from_str(&v.role)
+            .map_err(|e| DomainError::Internal(format!("Error de integridad de rol en BD: {e}")))?;
+        Ok(Self {
             id: v.id,
             email: v.email.to_ascii_lowercase(),
             username: v.username,
             full_name: v.full_name.unwrap_or_default(),
             password_hash: v.password_hash,
-            role: UserRole::from_str(&v.role),
+            role,
             is_active: v.is_active,
             is_temp_password: v.is_temp_password,
             failed_login_attempts: v.failed_login_attempts,
@@ -59,7 +63,7 @@ impl From<UserRow> for User {
             token_version: v.token_version,
             created_at: v.created_at,
             updated_at: v.updated_at,
-        }
+        })
     }
 }
 
@@ -76,7 +80,7 @@ impl UserRepository for PgUserRepository {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx)?;
-        Ok(rows.into_iter().map(Into::into).collect())
+        rows.into_iter().map(TryInto::try_into).collect()
     }
 
     async fn find_by_id(&self, id: Uuid) -> Result<Option<User>, DomainError> {
@@ -87,7 +91,7 @@ impl UserRepository for PgUserRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx)?;
-        Ok(row.map(Into::into))
+        row.map(TryInto::try_into).transpose()
     }
 
     async fn find_by_email(&self, email: &str) -> Result<Option<User>, DomainError> {
@@ -99,7 +103,7 @@ impl UserRepository for PgUserRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx)?;
-        Ok(row.map(Into::into))
+        row.map(TryInto::try_into).transpose()
     }
 
     async fn find_by_username(&self, username: &str) -> Result<Option<User>, DomainError> {
@@ -114,7 +118,7 @@ impl UserRepository for PgUserRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx)?;
-        Ok(row.map(Into::into))
+        row.map(TryInto::try_into).transpose()
     }
 
     async fn has_active_user_with_domain(&self, domain: &str) -> Result<bool, DomainError> {
@@ -168,7 +172,7 @@ impl UserRepository for PgUserRepository {
         .await
         .map_err(map_sqlx)?;
 
-        Ok(row.into())
+        row.try_into()
     }
 
     async fn create_user_with_role(
@@ -195,7 +199,7 @@ impl UserRepository for PgUserRepository {
         .await
         .map_err(map_sqlx)?;
 
-        Ok(row.into())
+        row.try_into()
     }
 
     async fn increment_failed_login_attempts(&self, user_id: Uuid) -> Result<(), DomainError> {
@@ -251,7 +255,7 @@ impl UserRepository for PgUserRepository {
         .await
         .map_err(map_sqlx)?;
 
-        Ok(row.into())
+        row.try_into()
     }
 
     async fn update_credentials(
@@ -283,7 +287,7 @@ impl UserRepository for PgUserRepository {
         .await
         .map_err(map_sqlx)?;
 
-        Ok(row.into())
+        row.try_into()
     }
 
     async fn tokens_invalid_before(
@@ -314,6 +318,6 @@ impl UserRepository for PgUserRepository {
         .await
         .map_err(map_sqlx)?;
 
-        Ok(row.into())
+        row.try_into()
     }
 }

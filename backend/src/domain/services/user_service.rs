@@ -27,6 +27,7 @@ pub struct UserService {
     repo: Arc<dyn UserRepository>,
     allowed_domain_repo: Arc<dyn AllowedDomainRepository>,
     email_sender: Arc<dyn EmailSender>,
+    print_dev_secrets: bool,
 }
 
 impl UserService {
@@ -39,7 +40,13 @@ impl UserService {
             repo,
             allowed_domain_repo,
             email_sender,
+            print_dev_secrets: false,
         }
+    }
+
+    pub fn with_print_dev_secrets(mut self, enabled: bool) -> Self {
+        self.print_dev_secrets = enabled;
+        self
     }
 
     pub async fn find_all(&self) -> Result<Vec<User>, DomainError> {
@@ -82,21 +89,30 @@ impl UserService {
         let temp_password = self.generate_temp_password(16)?;
         let hash = self.hash_password(&temp_password)?;
         let username = self.generate_unique_username(&email).await?;
+
+        // Enviar correo ANTES de persistir el usuario para no dejar cuentas
+        // huérfanas inactivas bloqueando el correo si Brevo falla en producción.
+        self.print_temp_password_delivery(&email, &temp_password);
+        if let Err(error) = self
+            .send_temp_password_email(
+                &email,
+                full_name,
+                &temp_password,
+                "Credenciales temporales de acceso",
+                "Se te asignaron nuevas credenciales temporales para acceder al sistema.",
+                "create_admin",
+            )
+            .await
+        {
+            if !self.print_dev_secrets {
+                return Err(error);
+            }
+        }
+
         let user = self
             .repo
             .create_admin(&email, &username, full_name, &hash, false)
             .await?;
-
-        self.print_temp_password_delivery(&email, &temp_password);
-        self.send_temp_password_email(
-            &email,
-            full_name,
-            &temp_password,
-            "Credenciales temporales de acceso",
-            "Se te asignaron nuevas credenciales temporales para acceder al sistema.",
-            "create_admin",
-        )
-        .await;
 
         Ok((user, temp_password))
     }
@@ -128,27 +144,35 @@ impl UserService {
         let temp_password = self.generate_temp_password(16)?;
         let hash = self.hash_password(&temp_password)?;
 
+        let recipient_name = if target_user.full_name.trim().is_empty() {
+            target_user.email.as_str()
+        } else {
+            target_user.full_name.as_str()
+        };
+
+        // Enviar correo ANTES de actualizar credenciales para no invalidar la
+        // contraseña anterior si Brevo falla en producción.
+        self.print_temp_password_delivery(&target_user.email, &temp_password);
+        if let Err(error) = self
+            .send_temp_password_email(
+                &target_user.email,
+                recipient_name,
+                &temp_password,
+                "Restablecimiento de contraseña temporal",
+                "El administrador restableció tu acceso y generó una nueva contraseña temporal.",
+                "force_reset_admin_password",
+            )
+            .await
+        {
+            if !self.print_dev_secrets {
+                return Err(error);
+            }
+        }
+
         let updated_user = self
             .repo
             .update_credentials(target_user.id, &target_user.email, &hash, true)
             .await?;
-
-        let recipient_name = if updated_user.full_name.trim().is_empty() {
-            updated_user.email.as_str()
-        } else {
-            updated_user.full_name.as_str()
-        };
-
-        self.print_temp_password_delivery(&updated_user.email, &temp_password);
-        self.send_temp_password_email(
-            &updated_user.email,
-            recipient_name,
-            &temp_password,
-            "Restablecimiento de contraseña temporal",
-            "El administrador restableció tu acceso y generó una nueva contraseña temporal.",
-            "force_reset_admin_password",
-        )
-        .await;
 
         tracing::warn!(
             actor_user_id = %actor_user_id,
@@ -189,27 +213,35 @@ impl UserService {
         let temp_password = self.generate_temp_password(16)?;
         let hash = self.hash_password(&temp_password)?;
 
+        let recipient_name = if target_user.full_name.trim().is_empty() {
+            target_user.email.as_str()
+        } else {
+            target_user.full_name.as_str()
+        };
+
+        // Enviar correo ANTES de actualizar credenciales para no invalidar la
+        // contraseña anterior si Brevo falla en producción.
+        self.print_temp_password_delivery(&target_user.email, &temp_password);
+        if let Err(error) = self
+            .send_temp_password_email(
+                &target_user.email,
+                recipient_name,
+                &temp_password,
+                "Restablecimiento de contraseña temporal",
+                "El administrador restableció tu acceso y generó una nueva contraseña temporal.",
+                "force_reset_app_user_password",
+            )
+            .await
+        {
+            if !self.print_dev_secrets {
+                return Err(error);
+            }
+        }
+
         let updated_user = self
             .repo
             .update_credentials(target_user.id, &target_user.email, &hash, true)
             .await?;
-
-        let recipient_name = if updated_user.full_name.trim().is_empty() {
-            updated_user.email.as_str()
-        } else {
-            updated_user.full_name.as_str()
-        };
-
-        self.print_temp_password_delivery(&updated_user.email, &temp_password);
-        self.send_temp_password_email(
-            &updated_user.email,
-            recipient_name,
-            &temp_password,
-            "Restablecimiento de contraseña temporal",
-            "El administrador restableció tu acceso y generó una nueva contraseña temporal.",
-            "force_reset_app_user_password",
-        )
-        .await;
 
         tracing::warn!(
             actor_user_id = %actor_user_id,
@@ -273,6 +305,13 @@ impl UserService {
     }
 
     fn print_temp_password_delivery(&self, email: &str, temp_password: &str) {
+        if !self.print_dev_secrets {
+            tracing::info!(
+                target_email = %email,
+                "Contraseña temporal generada (omitida de logs en producción)"
+            );
+            return;
+        }
         println!("=============================================");
         println!("Correo enviado a: {email}");
         println!("Contraseña temporal: {temp_password}");
@@ -287,7 +326,7 @@ impl UserService {
         subject: &str,
         intro: &str,
         action: &str,
-    ) {
+    ) -> Result<(), DomainError> {
         let message =
             self.build_temp_password_email(email, recipient_name, temp_password, subject, intro);
 
@@ -296,9 +335,14 @@ impl UserService {
                 target_email = %email,
                 action = action,
                 error = %error,
-                "No se pudo enviar el correo real; se conserva la simulación por terminal"
+                "No se pudo enviar el correo de credenciales temporales"
             );
+            return Err(DomainError::Internal(
+                "No se pudo enviar el correo con la contraseña temporal. Revisa la configuración de Brevo."
+                    .to_string(),
+            ));
         }
+        Ok(())
     }
 
     fn build_temp_password_email(
@@ -861,16 +905,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_create_admin_keeps_working_when_email_sender_fails() {
+    async fn test_create_admin_email_failure_behavior_by_env() {
+        // En producción (print_dev_secrets = false) debe fallar cerrado si Brevo falla.
         let user = make_user("existing@example.com", UserRole::SuperAdmin, true);
-        let (service, _repo, email_sender) = build_service(user, true);
+        let (prod_service, _repo, prod_email) = build_service(user.clone(), true);
+        let prod_res = prod_service
+            .create_admin("new.admin@example.com", "Nuevo Admin")
+            .await;
+        assert!(matches!(prod_res, Err(DomainError::Internal(_))));
+        assert_eq!(prod_email.messages().len(), 1);
 
-        let (_created_user, temp_password) = service
+        // En desarrollo (print_dev_secrets = true) conserva la simulación local.
+        let (dev_service, _repo, dev_email) = build_service(user, true);
+        let dev_service = dev_service.with_print_dev_secrets(true);
+        let (_created_user, temp_password) = dev_service
             .create_admin("new.admin@example.com", "Nuevo Admin")
             .await
-            .expect("la simulación en terminal no debe bloquear el flujo");
-
+            .expect("en dev la simulación en terminal no debe bloquear el flujo");
         assert!(!temp_password.is_empty());
+        assert_eq!(dev_email.messages().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_force_reset_preserves_previous_password_when_email_fails() {
+        let user = make_user("admin@example.com", UserRole::AdminHorarios, true);
+        let original_hash = user.password_hash.clone();
+        let target_id = user.id;
+        let actor_id = Uuid::new_v4();
+        let (service, repo, email_sender) = build_service(user, true);
+
+        let res = service.force_reset_admin_password(actor_id, target_id).await;
+        assert!(matches!(res, Err(DomainError::Internal(_))));
         assert_eq!(email_sender.messages().len(), 1);
+
+        let stored = repo.user.lock().unwrap().clone();
+        assert_eq!(stored.password_hash, original_hash);
+        assert!(!stored.is_temp_password);
     }
 }

@@ -26,6 +26,8 @@ Migracion inicial del backend NestJS a Rust usando Axum, async-graphql y SQLx, s
 
 Ver archivo `.env`:
 
+- `APP_ENV`
+- `ALLOW_TEST_EMAILS`
 - `APP_HOST`
 - `APP_PORT`
 - `DATABASE_URL`
@@ -35,9 +37,6 @@ Ver archivo `.env`:
 - `BREVO_API_KEY`
 - `BREVO_SENDER_EMAIL`
 - `BREVO_SENDER_NAME`
-- `GENESIS_SUPER_ADMIN_EMAIL`
-- `GENESIS_SUPER_ADMIN_PASSWORD`
-- `GENESIS_SUPER_ADMIN_NAME`
 
 `CORS_ORIGIN` admite:
 - Un origen: `http://localhost:8100`

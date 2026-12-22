@@ -15,15 +15,22 @@ pub struct BrevoEmailSender {
     api_key: String,
     sender_email: String,
     sender_name: String,
+    allow_test_emails: bool,
 }
 
 impl BrevoEmailSender {
-    pub fn new(api_key: String, sender_email: String, sender_name: String) -> Self {
+    pub fn new(
+        api_key: String,
+        sender_email: String,
+        sender_name: String,
+        allow_test_emails: bool,
+    ) -> Self {
         Self {
             client: Client::new(),
             api_key: api_key.trim().to_string(),
             sender_email: sender_email.trim().to_string(),
             sender_name: sender_name.trim().to_string(),
+            allow_test_emails,
         }
     }
 
@@ -66,9 +73,15 @@ impl EmailSender for BrevoEmailSender {
         } = message;
 
         if Self::is_test_recipient(&to_email) {
+            if !self.allow_test_emails {
+                return Err(DomainError::BadRequest(
+                    "Los correos de prueba (.test) están deshabilitados en este entorno"
+                        .to_string(),
+                ));
+            }
             tracing::info!(
                 target_email = %to_email,
-                "Destino .test detectado; se omite el envío real con Brevo"
+                "Destino .test detectado (ALLOW_TEST_EMAILS=true); se omite el envío real con Brevo"
             );
             println!("================ CORREO SIMULADO (.test) ================");
             println!("Para:    {}", to_email);

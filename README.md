@@ -155,12 +155,12 @@ docker compose up -d
 ### 2. Configurar el Backend
 Copia o edita el archivo `backend/.env`:
 ```ini
-APP_HOST=0.0.0.0
+APP_HOST=127.0.0.1
 APP_PORT=3000
-DATABASE_URL=postgres://postgres:root@localhost:5432/edusync_db
-JWT_SECRET=tu_clave_secreta_super_segura
+DATABASE_URL=postgres://<DB_USER>:<DB_PASSWORD>@localhost:5432/edusync_db
+JWT_SECRET=<secreto-aleatorio-minimo-32-caracteres>
 JWT_EXPIRES_IN_SECS=86400
-CORS_ORIGIN=*
+CORS_ORIGIN=https://cat.zihowl.dev
 
 # Optimización del Pool de PostgreSQL
 DB_MAX_CONNECTIONS=50

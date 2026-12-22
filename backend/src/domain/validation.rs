@@ -60,3 +60,16 @@ pub fn username_from_email(email: &str) -> String {
     };
     base.chars().take(40).collect()
 }
+
+/// Compara dos slices de bytes en tiempo constante para evitar ataques de temporización
+/// sobre códigos OTP o tokens.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= (ba ^ bb) as usize;
+    }
+    diff == 0
+}

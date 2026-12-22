@@ -11,5 +11,6 @@ pub struct PasswordReset {
     pub expires_at: DateTime<Utc>,
     pub attempts: i32,
     pub code_verified: bool,
+    pub is_dummy: bool,
     pub created_at: DateTime<Utc>,
 }

@@ -113,7 +113,13 @@ impl AuthMutation {
     ) -> async_graphql::Result<VerifyEmailResponseType> {
         let svc = ctx.data::<Arc<AuthService>>()?;
         let res = svc
-            .verify_email(&verify_input.verification_token, &verify_input.code)
+            .verify_email(
+                &verify_input.verification_token,
+                &verify_input.code,
+                &verify_input.username,
+                &verify_input.password,
+                &verify_input.password_confirmation,
+            )
             .await
             .map_err(to_gql_error)?;
         Ok(VerifyEmailResponseType {
@@ -163,6 +169,7 @@ impl AuthMutation {
         let user_id = svc
             .complete_password_reset(
                 &input.verification_token,
+                &input.code,
                 &input.new_password,
                 &input.new_password_confirmation,
             )

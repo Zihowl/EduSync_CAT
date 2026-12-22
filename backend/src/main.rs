@@ -80,7 +80,14 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let config = Arc::new(AppConfig::from_env());
+    let config = Arc::new(match AppConfig::from_env() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            tracing::error!(error = %e, "Configuración inválida");
+            eprintln!("Error de configuración: {e}");
+            std::process::exit(1);
+        }
+    });
     let connect_options = match PgConnectOptions::from_str(&config.database_url) {
         Ok(opts) => opts
             .log_slow_statements(tracing::log::LevelFilter::Warn, Duration::from_secs(5)),
@@ -141,11 +148,11 @@ async fn main() -> anyhow::Result<()> {
     let collaboration_repo: Arc<dyn CollaborationRepository> =
         Arc::new(PgCollaborationRepository::new(pool.clone()));
 
-    genesis_protocol(user_repo.clone()).await?;
+    genesis_protocol(user_repo.clone(), &config).await?;
 
     if config.brevo_api_key.trim().is_empty() || config.brevo_sender_email.trim().is_empty() {
         tracing::warn!(
-            "Brevo no está configurado por completo. La simulación por terminal seguirá activa, pero el correo real fallará hasta completar BREVO_API_KEY y BREVO_SENDER_EMAIL."
+            "Brevo no está configurado por completo. El correo real fallará hasta completar BREVO_API_KEY y BREVO_SENDER_EMAIL."
         );
     }
 
@@ -153,13 +160,17 @@ async fn main() -> anyhow::Result<()> {
         config.brevo_api_key.clone(),
         config.brevo_sender_email.clone(),
         config.brevo_sender_name.clone(),
+        config.allow_test_emails,
     ));
 
-    let user_service = Arc::new(UserService::new(
-        user_repo.clone(),
-        allowed_domain_repo.clone(),
-        brevo_email_sender.clone(),
-    ));
+    let user_service = Arc::new(
+        UserService::new(
+            user_repo.clone(),
+            allowed_domain_repo.clone(),
+            brevo_email_sender.clone(),
+        )
+        .with_print_dev_secrets(!config.is_production() && config.allow_test_emails),
+    );
     let auth_service = Arc::new(
         AuthService::new(
             user_repo.clone(),
@@ -242,6 +253,7 @@ async fn main() -> anyhow::Result<()> {
     let realtime = Arc::new(RealtimeBroadcaster::new());
 
     spawn_audit_retention_task(audit_log_repo.clone());
+    spawn_otp_cleanup_task(pool.clone());
 
     let mut schema_builder = build_schema()
         .data(auth_service.clone())
@@ -280,7 +292,8 @@ async fn main() -> anyhow::Result<()> {
         auth_cache,
     };
 
-    let cors = build_cors_layer(&config.cors_origin)?;
+    let cors = build_cors_layer(&config.cors_origin, config.is_production())?;
+    let rate_limiter = Arc::new(RateLimiter::new());
 
     const GRAPHQL_BODY_LIMIT_BYTES: usize = 12 * 1024 * 1024;
     const UPLOAD_BODY_LIMIT_BYTES: usize = 11 * 1024 * 1024;
@@ -305,6 +318,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/public/schedules", get(public_schedules))
         .layer(Extension(config.clone()))
         .layer(axum::middleware::from_fn_with_state(
+            rate_limiter,
+            rate_limit_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
             config.clone(),
             security_headers_middleware,
         ))
@@ -316,7 +333,11 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Backend Rust escuchando en http://{}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }
@@ -431,6 +452,7 @@ async fn graphql_ws_handler(
                         let raw_auth = parse_ws_authorization(&value)?;
 
                         let mut data = async_graphql::Data::default();
+                        data.insert(backend::adapters::graphql::schema::WsOnlyConnection);
                         let Some(auth_header) = raw_auth else {
                             // Conexión anónima (p. ej. kiosko público): solo recibirá Schedules.
                             data.insert(backend::adapters::graphql::realtime::WsViewer {
@@ -487,9 +509,12 @@ async fn graphql_playground(Extension(config): Extension<Arc<AppConfig>>) -> imp
 }
 
 // Checa si la base de datos tiene usuarios. Si no tiene, o si solo tiene un usuario
-// con email @setup.local, genera credenciales de súper administrador y las muestra
-// en consola.
-async fn genesis_protocol(user_repo: Arc<dyn UserRepository>) -> anyhow::Result<()> {
+// con email @setup.local, genera credenciales de súper administrador.
+// En producción nunca imprime la contraseña en stdout: la guarda en un archivo 0600.
+async fn genesis_protocol(
+    user_repo: Arc<dyn UserRepository>,
+    config: &AppConfig,
+) -> anyhow::Result<()> {
     let users = user_repo.find_all().await.map_err(anyhow::Error::msg)?;
 
     let mut replace_existing_user_id: Option<uuid::Uuid> = None;
@@ -500,7 +525,7 @@ async fn genesis_protocol(user_repo: Arc<dyn UserRepository>) -> anyhow::Result<
         tracing::warn!("Unico usuario setup.local detectado. Regenerando credenciales...");
         replace_existing_user_id = Some(users[0].id);
     } else {
-        tracing::warn!("Protocolo Génesis ya ejecutado: No se necesita regenerar.");
+        tracing::info!("Protocolo Génesis ya ejecutado: No se necesita regenerar.");
         return Ok(());
     }
 
@@ -512,12 +537,41 @@ async fn genesis_protocol(user_repo: Arc<dyn UserRepository>) -> anyhow::Result<
     let password = generate_genesis_password(&mut rng);
     let hash = hash_password(&password)?;
 
-    if let Some(user_id) = replace_existing_user_id {
+    // En producción escribir primero el archivo con modo 0600 antes de crear el
+    // usuario en BD, para evitar un admin sin contraseña conocida si falla disco/permisos.
+    let creds_path = "genesis_credentials.tmp";
+    let write_creds_file = !(!config.is_production() && config.allow_test_emails);
+    if write_creds_file {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            const O_NOFOLLOW: i32 = 0o400000;
+            opts.mode(0o600).custom_flags(O_NOFOLLOW);
+        }
+        let mut file = opts.open(creds_path)?;
+        if !file.metadata()?.is_file() {
+            return Err(anyhow::Error::msg(
+                "genesis_credentials.tmp debe ser un archivo regular",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        writeln!(file, "email={email}\npassword={password}")?;
+        file.sync_all()?;
+    }
+
+    let db_result = if let Some(user_id) = replace_existing_user_id {
         user_repo
             .update_credentials(user_id, &email, &hash, true)
             .await
-            .map_err(anyhow::Error::msg)?;
-        tracing::warn!("Protocolo Génesis: Usuario existente setup.local actualizado.");
+            .map(|_| ())
+            .map_err(anyhow::Error::msg)
     } else {
         user_repo
             .create_admin(
@@ -528,19 +582,30 @@ async fn genesis_protocol(user_repo: Arc<dyn UserRepository>) -> anyhow::Result<
                 true,
             )
             .await
-            .map_err(anyhow::Error::msg)?;
-        tracing::warn!("Protocolo Génesis: Súper Administrador creado.");
+            .map(|_| ())
+            .map_err(anyhow::Error::msg)
+    };
+
+    if let Err(err) = db_result {
+        if write_creds_file {
+            let _ = std::fs::remove_file(creds_path);
+        }
+        return Err(err);
     }
 
-    // Print credentials in formatted output
-    println!("=============================================");
-    println!(" CREDENCIALES DE SÚPER ADMINISTRADOR");
-    println!("=============================================");
-    println!(" Correo:    {}", email);
-    println!(" Contraseña: {}", password);
-    println!("=============================================");
-
-    tracing::warn!("Protocolo Génesis completado. Las credenciales son válidas para uso único.");
+    if write_creds_file {
+        tracing::warn!(
+            path = creds_path,
+            "Protocolo Génesis completado: credenciales escritas en archivo local con permisos 0600 (elimínalo tras primer acceso)."
+        );
+    } else {
+        println!("=============================================");
+        println!(" CREDENCIALES DE SÚPER ADMINISTRADOR (DEV)");
+        println!("=============================================");
+        println!(" Correo:     {}", email);
+        println!(" Contraseña: {}", password);
+        println!("=============================================");
+    }
 
     Ok(())
 }
@@ -590,10 +655,191 @@ fn hash_password(password: &str) -> anyhow::Result<String> {
         })
 }
 
-fn build_cors_layer(cors_origin: &str) -> anyhow::Result<CorsLayer> {
-    let mut layer = CorsLayer::new().allow_headers(Any).allow_methods(Any);
+struct RateLimiter {
+    buckets: tokio::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<std::time::Instant>>>,
+}
+
+impl RateLimiter {
+    fn new() -> Self {
+        Self {
+            buckets: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    async fn check(&self, key: String, max_requests: usize, window: Duration) -> bool {
+        let now = std::time::Instant::now();
+        let mut buckets = self.buckets.lock().await;
+        if buckets.len() > 10_000 {
+            buckets.retain(|_, q| q.back().map(|t| now.duration_since(*t) < window).unwrap_or(false));
+        }
+        let queue = buckets.entry(key).or_default();
+        while let Some(front) = queue.front() {
+            if now.duration_since(*front) >= window {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        if queue.len() >= max_requests {
+            return false;
+        }
+        queue.push_back(now);
+        true
+    }
+}
+
+fn client_ip_from_request(req: &axum::extract::Request) -> String {
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+
+    // Solo confiar en cabeceras de proxy (Cloudflare/tunnel) cuando el socket
+    // proviene de loopback, para evitar spoofing desde la LAN.
+    let trust_proxy_headers = peer_ip.map(|ip| ip.is_loopback()).unwrap_or(false);
+    if trust_proxy_headers {
+        if let Some(cf_ip) = req
+            .headers()
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return cf_ip.to_string();
+        }
+        if let Some(fwd) = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return fwd.to_string();
+        }
+    }
+
+    peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn is_sensitive_auth_operation(body: &[u8]) -> bool {
+    const SENSITIVE_OPS: &[&str] = &[
+        "Login",
+        "Register",
+        "RequestPasswordReset",
+        "VerifyPasswordResetCode",
+        "VerifyEmail",
+        "CompletePasswordReset",
+    ];
+    if body.is_empty() {
+        return false;
+    }
+    // Parsear el JSON decodifica escapes Unicode (\u004cogin -> Login) y evita
+    // el bypass por padding/comentarios > 65 KB.
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
+        // Fail-closed ante cuerpos malformados enviados a POST /graphql.
+        return true;
+    };
+    let check_obj = |obj: &serde_json::Map<String, serde_json::Value>| -> bool {
+        if let Some(op_name) = obj.get("operationName").and_then(|v| v.as_str()) {
+            if SENSITIVE_OPS.iter().any(|op| op_name.contains(op)) {
+                return true;
+            }
+        }
+        if let Some(query) = obj.get("query").and_then(|v| v.as_str()) {
+            if SENSITIVE_OPS.iter().any(|op| query.contains(op)) {
+                return true;
+            }
+        }
+        false
+    };
+    match &json {
+        serde_json::Value::Object(obj) => check_obj(obj),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|item| item.as_object().map(check_obj).unwrap_or(true)),
+        _ => true,
+    }
+}
+
+async fn rate_limit_middleware(
+    State(limiter): State<Arc<RateLimiter>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path().to_string();
+    if path == "/health" {
+        return next.run(req).await;
+    }
+
+    let ip = client_ip_from_request(&req);
+    // Límites dimensionados para redes escolares detrás de NAT compartida.
+    let global_ok = limiter
+        .check(format!("global:{ip}"), 600, Duration::from_secs(60))
+        .await;
+    if !global_ok {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "Demasiadas solicitudes. Intenta más tarde." })),
+        )
+            .into_response();
+    }
+
+    if path == "/graphql" && req.method() == axum::http::Method::POST {
+        let (parts, body) = req.into_parts();
+        let bytes = match axum::body::to_bytes(body, 12 * 1024 * 1024).await {
+            Ok(b) => b,
+            Err(_) => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(serde_json::json!({ "error": "Cuerpo de solicitud demasiado grande" })),
+                )
+                    .into_response();
+            }
+        };
+
+        if is_sensitive_auth_operation(&bytes) {
+            let auth_ok = limiter
+                .check(format!("auth:{ip}"), 40, Duration::from_secs(60))
+                .await;
+            if !auth_ok {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "errors": [{ "message": "Demasiados intentos. Espera un minuto antes de reintentar." }]
+                    })),
+                )
+                    .into_response();
+            }
+        }
+
+        let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+        return next.run(req).await;
+    }
+
+    next.run(req).await
+}
+
+fn build_cors_layer(cors_origin: &str, is_production: bool) -> anyhow::Result<CorsLayer> {
+    use axum::http::{header, Method};
+
+    let mut layer = CorsLayer::new()
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            axum::http::HeaderName::from_static("x-requested-with"),
+        ])
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS]);
 
     if cors_origin.trim() == "*" {
+        if is_production {
+            return Err(anyhow::Error::msg(
+                "CORS_ORIGIN='*' está prohibido en producción.",
+            ));
+        }
         return Ok(layer.allow_origin(Any));
     }
 
@@ -607,12 +853,49 @@ fn build_cors_layer(cors_origin: &str) -> anyhow::Result<CorsLayer> {
 
     if origins.is_empty() {
         return Err(anyhow::Error::msg(
-            "CORS_ORIGIN está vacío. Usa '*' o uno o más orígenes separados por comas.",
+            "CORS_ORIGIN está vacío. Usa uno o más orígenes separados por comas.",
         ));
     }
 
     layer = layer.allow_origin(origins);
     Ok(layer)
+}
+
+fn spawn_otp_cleanup_task(pool: sqlx::PgPool) {
+    tokio::spawn(async move {
+        const CLEANUP_INTERVAL_SECS: u64 = 60 * 10;
+        let mut interval = tokio::time::interval(Duration::from_secs(CLEANUP_INTERVAL_SECS));
+        loop {
+            interval.tick().await;
+            let resets = sqlx::query("DELETE FROM password_resets WHERE expires_at <= NOW()")
+                .execute(&pool)
+                .await;
+            let pending =
+                sqlx::query("DELETE FROM pending_registrations WHERE expires_at <= NOW()")
+                    .execute(&pool)
+                    .await;
+            match (resets, pending) {
+                (Ok(r), Ok(p)) => {
+                    let removed = r.rows_affected() + p.rows_affected();
+                    if removed > 0 {
+                        tracing::info!(
+                            resets_removed = r.rows_affected(),
+                            pending_removed = p.rows_affected(),
+                            "OTP: limpieza periódica de filas expiradas completada"
+                        );
+                    }
+                }
+                (r, p) => {
+                    if let Err(err) = r {
+                        tracing::warn!(error = %err, "OTP: fallo al purgar password_resets expirados");
+                    }
+                    if let Err(err) = p {
+                        tracing::warn!(error = %err, "OTP: fallo al purgar pending_registrations expirados");
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn spawn_audit_retention_task(audit_repo: Arc<dyn AuditLogRepository>) {
@@ -652,6 +935,8 @@ mod tests {
 
     fn make_config(enable_graphql_playground: bool) -> Arc<AppConfig> {
         Arc::new(AppConfig {
+            app_env: "test".into(),
+            allow_test_emails: false,
             app_host: "127.0.0.1".into(),
             app_port: 3000,
             database_url: String::new(),
@@ -661,9 +946,6 @@ mod tests {
             brevo_api_key: String::new(),
             brevo_sender_email: String::new(),
             brevo_sender_name: String::new(),
-            genesis_super_admin_email: String::new(),
-            genesis_super_admin_password: String::new(),
-            genesis_super_admin_name: String::new(),
             fcm_service_account_path: String::new(),
             fcm_project_id: String::new(),
             db_max_connections: 1,
@@ -755,5 +1037,113 @@ mod tests {
         assert!(
             parse_ws_authorization(&serde_json::json!({ "Authorization": "Basic xyz" })).is_err()
         );
+    }
+
+    #[test]
+    fn sensitive_auth_detection_handles_unicode_escapes_and_large_payloads() {
+        // Escape Unicode \u004cogin -> Login
+        let escaped = br#"{"query":"mutation { \u004cogin { accessToken } }"}"#;
+        assert!(is_sensitive_auth_operation(escaped));
+
+        // Payload > 65 KB con padding no debe hacer fail-open
+        let padding = " ".repeat(70_000);
+        let padded = format!(r#"{{"query":"mutation {{ Login {{ accessToken }} }}","pad":"{padding}"}}"#);
+        assert!(is_sensitive_auth_operation(padded.as_bytes()));
+
+        // Operación no sensible
+        let normal = br#"{"query":"{ GetSchedules { id } }"}"#;
+        assert!(!is_sensitive_auth_operation(normal));
+
+        // JSON inválido -> fail-closed
+        assert!(is_sensitive_auth_operation(b"{not json"));
+
+        // Array con elemento no-objeto -> fail-closed
+        assert!(is_sensitive_auth_operation(br#"[{"query":"{ GetSchedules { id } }"}, 123]"#));
+    }
+
+    #[test]
+    fn client_ip_trusts_proxy_headers_only_from_loopback() {
+        let make_req = |peer: &str, cf: &str| {
+            let mut req = axum::extract::Request::builder()
+                .uri("/graphql")
+                .header("cf-connecting-ip", cf)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let addr: SocketAddr = peer.parse().unwrap();
+            req.extensions_mut().insert(axum::extract::ConnectInfo(addr));
+            req
+        };
+
+        assert_eq!(
+            client_ip_from_request(&make_req("127.0.0.1:54321", "203.0.113.9")),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            client_ip_from_request(&make_req("192.168.1.50:54321", "203.0.113.9")),
+            "192.168.1.50"
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_enforces_window_limit() {
+        let limiter = RateLimiter::new();
+        assert!(limiter.check("k".into(), 2, Duration::from_secs(60)).await);
+        assert!(limiter.check("k".into(), 2, Duration::from_secs(60)).await);
+        assert!(!limiter.check("k".into(), 2, Duration::from_secs(60)).await);
+        assert!(limiter.check("other".into(), 2, Duration::from_secs(60)).await);
+    }
+
+    #[test]
+    fn cors_rejects_wildcard_in_production() {
+        assert!(build_cors_layer("*", true).is_err());
+        assert!(build_cors_layer("https://cat.zihowl.dev", true).is_ok());
+        assert!(build_cors_layer("*", false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn ws_extension_blocks_queries_and_mutations() {
+        use async_graphql::{EmptySubscription, Object, Request, Schema};
+        use backend::adapters::graphql::schema::{WsOnlyConnection, WsSubscriptionOnlyExtension};
+
+        struct DummyQuery;
+        #[Object]
+        impl DummyQuery {
+            async fn ping(&self) -> &str {
+                "pong"
+            }
+        }
+
+        struct DummyMutation;
+        #[Object]
+        impl DummyMutation {
+            async fn do_thing(&self) -> bool {
+                true
+            }
+        }
+
+        let schema = Schema::build(DummyQuery, DummyMutation, EmptySubscription)
+            .extension(WsSubscriptionOnlyExtension)
+            .finish();
+
+        // HTTP (sin WsOnlyConnection) sí permite query
+        let http_res = schema.execute(Request::new("{ ping }")).await;
+        assert!(http_res.errors.is_empty());
+
+        // WS (con WsOnlyConnection) rechaza query y mutation
+        let ws_query = schema
+            .execute(Request::new("{ ping }").data(WsOnlyConnection))
+            .await;
+        assert!(ws_query
+            .errors
+            .iter()
+            .any(|e| e.message.contains("Solo se permiten subscripciones por WebSocket")));
+
+        let ws_mutation = schema
+            .execute(Request::new("mutation { doThing }").data(WsOnlyConnection))
+            .await;
+        assert!(ws_mutation
+            .errors
+            .iter()
+            .any(|e| e.message.contains("Solo se permiten subscripciones por WebSocket")));
     }
 }

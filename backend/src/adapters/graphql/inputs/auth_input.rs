@@ -33,6 +33,9 @@ pub struct RegisterInput {
 pub struct VerifyEmailInput {
     pub verification_token: String,
     pub code: String,
+    pub username: String,
+    pub password: String,
+    pub password_confirmation: String,
 }
 
 #[derive(InputObject, Clone)]
@@ -49,6 +52,7 @@ pub struct VerifyResetCodeInput {
 #[derive(InputObject, Clone)]
 pub struct CompletePasswordResetInput {
     pub verification_token: String,
+    pub code: String,
     pub new_password: String,
     pub new_password_confirmation: String,
 }
