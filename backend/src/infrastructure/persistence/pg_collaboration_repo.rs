@@ -260,6 +260,7 @@ impl CollaborationRepository for PgCollaborationRepository {
             String,
             String,
             String,
+            Option<DateTime<Utc>>,
             DateTime<Utc>,
             String,
             String,
@@ -270,7 +271,7 @@ impl CollaborationRepository for PgCollaborationRepository {
             Option<String>,
         )> = sqlx::query_as(
             "SELECT t.id, t.owner_user_id, t.ciphertext, t.enc_key, t.scope, t.title_preview,
-                    t.created_at, r.status, r.sub_state, o.username, o.full_name,
+                    t.owner_unlinked_at, t.created_at, r.status, r.sub_state, o.username, o.full_name,
                     r.inviter_user_id, iu.username, iu.full_name
              FROM shared_task_recipients r
              JOIN shared_tasks t ON t.id = r.shared_task_id
@@ -296,6 +297,7 @@ impl CollaborationRepository for PgCollaborationRepository {
                     enc_key,
                     scope,
                     title_preview,
+                    owner_unlinked_at,
                     created_at,
                     status,
                     sub_state,
@@ -312,7 +314,7 @@ impl CollaborationRepository for PgCollaborationRepository {
                         enc_key,
                         scope,
                         title_preview,
-                        owner_unlinked_at: None,
+                        owner_unlinked_at,
                         created_at,
                     },
                     status,
@@ -1184,6 +1186,7 @@ impl CollaborationRepository for PgCollaborationRepository {
                     String,
                     String,
                     String,
+                    Option<DateTime<Utc>>,
                     DateTime<Utc>,
                     String,
                     String,
@@ -1194,7 +1197,7 @@ impl CollaborationRepository for PgCollaborationRepository {
                     Option<String>,
                 )> = sqlx::query_as(
                     "SELECT t.id, t.owner_user_id, t.ciphertext, t.enc_key, t.scope,
-                            t.title_preview, t.created_at,
+                            t.title_preview, t.owner_unlinked_at, t.created_at,
                             r.status, r.sub_state, o.username, o.full_name,
                             r.inviter_user_id, iu.username, iu.full_name
                      FROM shared_task_recipients r
@@ -1223,6 +1226,7 @@ impl CollaborationRepository for PgCollaborationRepository {
                     String,
                     String,
                     String,
+                    Option<DateTime<Utc>>,
                     DateTime<Utc>,
                     String,
                     String,
@@ -1233,7 +1237,7 @@ impl CollaborationRepository for PgCollaborationRepository {
                     Option<String>,
                 )> = sqlx::query_as(
                     "SELECT t.id, t.owner_user_id, t.ciphertext, t.enc_key, t.scope,
-                            t.title_preview, t.created_at,
+                            t.title_preview, t.owner_unlinked_at, t.created_at,
                             COALESCE(r.status, 'OWNER') AS status,
                             COALESCE(r.sub_state, 'OPEN') AS sub_state,
                             o.username, o.full_name,
@@ -1270,6 +1274,7 @@ fn row_to_inbox_item(
         String,
         String,
         String,
+        Option<DateTime<Utc>>,
         DateTime<Utc>,
         String,
         String,
@@ -1287,6 +1292,7 @@ fn row_to_inbox_item(
         enc_key,
         scope,
         title_preview,
+        owner_unlinked_at,
         created_at,
         status,
         sub_state,
@@ -1304,7 +1310,7 @@ fn row_to_inbox_item(
             enc_key,
             scope,
             title_preview,
-            owner_unlinked_at: None,
+            owner_unlinked_at,
             created_at,
         },
         status,

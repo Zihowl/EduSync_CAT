@@ -769,3 +769,102 @@ impl CollaborationService {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::models::shared_task::AcademicProfile;
+    use crate::domain::models::user::User;
+    use async_trait::async_trait;
+
+    struct DummyCollabRepo {
+        task: SharedTask,
+    }
+    #[async_trait]
+    impl CollaborationRepository for DummyCollabRepo {
+        async fn upsert_academic_profile(&self, _: Uuid, _: Option<i32>, _: Option<i32>) -> Result<(), DomainError> { Ok(()) }
+        async fn find_academic_profile(&self, _: Uuid) -> Result<Option<AcademicProfile>, DomainError> { Ok(None) }
+        async fn find_candidates(&self, _: Uuid, _: Option<i32>, _: Option<i32>, _: Option<&str>, _: Option<Uuid>) -> Result<Vec<ShareCandidate>, DomainError> { Ok(vec![]) }
+        async fn create_shared_task(&self, _: Uuid, _: &str, _: &str, _: &str, _: &str, _: &[Uuid]) -> Result<SharedTask, DomainError> { Err(DomainError::Internal("unused".into())) }
+        async fn find_shared_task(&self, id: Uuid) -> Result<Option<SharedTask>, DomainError> {
+            Ok((self.task.id == id).then(|| self.task.clone()))
+        }
+        async fn find_inbox(&self, _: Uuid) -> Result<Vec<InboxItem>, DomainError> { Ok(vec![]) }
+        async fn find_outbox(&self, _: Uuid) -> Result<Vec<OutboxItem>, DomainError> { Ok(vec![]) }
+        async fn find_my_shared_tasks(&self, _: Uuid, _: MySharedTasksFilter) -> Result<Vec<InboxItem>, DomainError> { Ok(vec![]) }
+        async fn recipient_status(&self, _: Uuid, _: Uuid) -> Result<Option<String>, DomainError> { Ok(None) }
+        async fn recipient_inviter(&self, _: Uuid, _: Uuid) -> Result<Option<Uuid>, DomainError> { Ok(None) }
+        async fn set_recipient_status(&self, _: Uuid, _: Uuid, _: &str) -> Result<(), DomainError> { Ok(()) }
+        async fn set_recipient_completed(&self, _: Uuid, _: Uuid, _: bool) -> Result<Uuid, DomainError> { Err(DomainError::Internal("unused".into())) }
+        async fn recipient_has_completed(&self, _: Uuid, _: Uuid) -> Result<bool, DomainError> { Ok(false) }
+        async fn mark_sub_state(&self, _: Uuid, _: Uuid, _: SubState) -> Result<Uuid, DomainError> { Ok(Uuid::new_v4()) }
+        async fn forward_share(&self, _: Uuid, _: Uuid, _: &[Uuid]) -> Result<ForwardResult, DomainError> { Err(DomainError::Internal("unused".into())) }
+        async fn unlink_recipient(&self, _: Uuid, _: Uuid) -> Result<Vec<Uuid>, DomainError> { Ok(vec![]) }
+        async fn unlink_owner(&self, _: Uuid, _: Uuid) -> Result<Vec<Uuid>, DomainError> { Ok(vec![]) }
+        async fn find_last_survivor(&self, _: Uuid) -> Result<Option<Uuid>, DomainError> { Ok(None) }
+        async fn count_others_active(&self, _: Uuid, _: Uuid) -> Result<i64, DomainError> { Ok(0) }
+        async fn list_participants(&self, _: Uuid, _: Uuid) -> Result<Vec<Participant>, DomainError> { Ok(vec![]) }
+        async fn archive_for_recipient(&self, _: Uuid, _: Uuid) -> Result<(), DomainError> { Ok(()) }
+        async fn archive_for_owner(&self, _: Uuid, _: Uuid) -> Result<(), DomainError> { Ok(()) }
+        async fn recipient_summaries(&self, _: &[Uuid]) -> Result<Vec<crate::domain::ports::collaboration_repository::RecipientSummary>, DomainError> { Ok(vec![]) }
+        async fn count_reminders_last_24h(&self, _: Uuid, _: Uuid, _: Uuid) -> Result<i64, DomainError> { Ok(0) }
+        async fn create_reminder(&self, _: Uuid, _: Uuid, _: Uuid) -> Result<(), DomainError> { Ok(()) }
+        async fn actor_identity(&self, _: Uuid) -> Result<Option<(String, String)>, DomainError> { Ok(None) }
+        async fn register_device_token(&self, _: Uuid, _: &str, _: &str) -> Result<(), DomainError> { Ok(()) }
+        async fn unregister_device_token(&self, _: Uuid, _: &str) -> Result<(), DomainError> { Ok(()) }
+        async fn tokens_for_user(&self, _: Uuid) -> Result<Vec<String>, DomainError> { Ok(vec![]) }
+        async fn drop_token(&self, _: &str) -> Result<(), DomainError> { Ok(()) }
+        async fn create_notification_event(&self, _: Uuid, _: &str, _: Option<Uuid>, _: Option<Uuid>, _: &str) -> Result<Uuid, DomainError> { Ok(Uuid::new_v4()) }
+        async fn find_notification_events(&self, _: Uuid, _: Option<DateTime<Utc>>, _: i64) -> Result<Vec<NotificationEvent>, DomainError> { Ok(vec![]) }
+        async fn ack_notification_events(&self, _: Uuid, _: &[Uuid]) -> Result<(), DomainError> { Ok(()) }
+    }
+
+    struct DummyUserRepo;
+    #[async_trait]
+    impl UserRepository for DummyUserRepo {
+        async fn find_all(&self) -> Result<Vec<User>, DomainError> { Ok(vec![]) }
+        async fn find_by_id(&self, _: Uuid) -> Result<Option<User>, DomainError> { Ok(None) }
+        async fn find_by_email(&self, _: &str) -> Result<Option<User>, DomainError> { Ok(None) }
+        async fn find_by_username(&self, _: &str) -> Result<Option<User>, DomainError> { Ok(None) }
+        async fn create_admin(&self, _: &str, _: &str, _: &str, _: &str, _: bool) -> Result<User, DomainError> { Err(DomainError::Internal("unused".into())) }
+        async fn create_user_with_role(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> Result<User, DomainError> { Err(DomainError::Internal("unused".into())) }
+        async fn increment_failed_login_attempts(&self, _: Uuid) -> Result<(), DomainError> { Ok(()) }
+        async fn reset_failed_login_attempts(&self, _: Uuid) -> Result<(), DomainError> { Ok(()) }
+        async fn set_lockout_until(&self, _: Uuid, _: Option<DateTime<Utc>>) -> Result<(), DomainError> { Ok(()) }
+        async fn set_is_active(&self, _: Uuid, _: bool) -> Result<User, DomainError> { Err(DomainError::Internal("unused".into())) }
+        async fn update_credentials(&self, _: Uuid, _: &str, _: &str, _: bool) -> Result<User, DomainError> { Err(DomainError::Internal("unused".into())) }
+    }
+
+    struct DummyNotifier;
+    #[async_trait]
+    impl NotificationSender for DummyNotifier {
+        async fn send(&self, _: PushMessage) -> Result<bool, NotificationError> { Ok(true) }
+    }
+
+    #[tokio::test]
+    async fn unlinked_owner_loses_participant_access_and_reminders() {
+        let owner_id = Uuid::new_v4();
+        let peer_id = Uuid::new_v4();
+        let task = SharedTask {
+            id: Uuid::new_v4(),
+            owner_user_id: owner_id,
+            ciphertext: "enc".into(),
+            enc_key: "key".into(),
+            scope: "SELECTED".into(),
+            title_preview: "Tarea".into(),
+            owner_unlinked_at: Some(Utc::now()),
+            created_at: Utc::now(),
+        };
+        let svc = CollaborationService::new(
+            Arc::new(DummyCollabRepo { task: task.clone() }),
+            Arc::new(DummyUserRepo),
+            Arc::new(DummyNotifier),
+        );
+
+        let participants_res = svc.participants(owner_id, task.id).await;
+        assert!(matches!(participants_res, Err(DomainError::Unauthorized(_))));
+
+        let reminder_res = svc.send_reminder(owner_id, task.id, peer_id).await;
+        assert!(matches!(reminder_res, Err(DomainError::Unauthorized(_))));
+    }
+}

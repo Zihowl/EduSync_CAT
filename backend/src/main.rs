@@ -259,7 +259,8 @@ async fn main() -> anyhow::Result<()> {
         .data(collaboration_service.clone())
         .data(config.clone())
         .data(realtime.clone())
-        .data(auth_cache.clone());
+        .data(auth_cache.clone())
+        .data(user_repo.clone());
     if !config.enable_graphql_playground {
         schema_builder = schema_builder.disable_introspection();
     }
@@ -405,14 +406,35 @@ async fn graphql_ws_handler(
                     let user_repo = user_repo.clone();
                     let auth_cache = auth_cache.clone();
                     async move {
-                        let auth_header = value
+                        let raw_auth = value
                             .as_object()
                             .and_then(|map| {
                                 map.get("authorization")
                                     .or_else(|| map.get("Authorization"))
                             })
                             .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+
+                        let mut data = async_graphql::Data::default();
+                        let Some(auth_header) = raw_auth else {
+                            // Conexión anónima (p. ej. kiosko público): solo recibirá Schedules.
+                            data.insert(backend::adapters::graphql::realtime::WsViewer {
+                                user: None,
+                                token_exp: None,
+                            });
+                            return Ok(data);
+                        };
+
+                        let token_str = auth_header
+                            .strip_prefix("Bearer ")
                             .ok_or_else(|| async_graphql::Error::new("No autorizado"))?;
+                        let claims = backend::adapters::auth::jwt::decode_jwt(
+                            token_str,
+                            &config.jwt_secret,
+                        )
+                        .map_err(|_| async_graphql::Error::new("No autorizado"))?;
+
                         let mut headers = HeaderMap::new();
                         let header_value = HeaderValue::from_str(auth_header)
                             .map_err(|_| async_graphql::Error::new("No autorizado"))?;
@@ -431,7 +453,10 @@ async fn graphql_ws_handler(
                             return Err(async_graphql::Error::new("Acceso denegado"));
                         }
 
-                        let mut data = async_graphql::Data::default();
+                        data.insert(backend::adapters::graphql::realtime::WsViewer {
+                            user: Some(auth_user.clone()),
+                            token_exp: Some(claims.exp),
+                        });
                         data.insert(auth_user);
                         Ok(data)
                     }

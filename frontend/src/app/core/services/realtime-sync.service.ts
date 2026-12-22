@@ -28,6 +28,8 @@ export class RealtimeSyncService {
     private socket: WebSocket | null = null;
     private reconnectAttempt = 0;
     private reconnectTimer: number | null = null;
+    private manuallyDisconnected = false;
+    private authRejected = false;
     private readonly subscriptionId = 'realtime-events';
     private readonly query = 'subscription RealtimeEvents { RealtimeEvents { scopes } }';
 
@@ -57,12 +59,12 @@ export class RealtimeSyncService {
         return revision;
     }
 
-    private connect(): void {
+    connect(): void {
         if (typeof window === 'undefined') {
             return;
         }
 
-        if (!localStorage.getItem('auth_token')) {
+        if (this.authRejected) {
             return;
         }
 
@@ -70,12 +72,37 @@ export class RealtimeSyncService {
             return;
         }
 
+        this.manuallyDisconnected = false;
         this.clearReconnectTimer();
         this.socket = new WebSocket(this.buildWebSocketUrl(), ['graphql-transport-ws', 'graphql-ws']);
         this.socket.addEventListener('open', this.handleOpen);
         this.socket.addEventListener('message', this.handleMessage);
         this.socket.addEventListener('close', this.handleClose);
         this.socket.addEventListener('error', this.handleError);
+    }
+
+    disconnect(): void {
+        this.manuallyDisconnected = true;
+        this.reconnectAttempt = 0;
+        this.clearReconnectTimer();
+
+        if (this.socket) {
+            const old = this.socket;
+            this.socket = null;
+            old.removeEventListener('open', this.handleOpen);
+            old.removeEventListener('message', this.handleMessage);
+            old.removeEventListener('close', this.handleClose);
+            old.removeEventListener('error', this.handleError);
+            if (old.readyState === WebSocket.OPEN || old.readyState === WebSocket.CONNECTING) {
+                old.close();
+            }
+        }
+    }
+
+    reconnect(): void {
+        this.authRejected = false;
+        this.disconnect();
+        this.connect();
     }
 
     private readonly handleOpen = (): void => {
@@ -112,6 +139,10 @@ export class RealtimeSyncService {
             case 'ping':
                 this.sendJson({ type: 'pong', payload: message?.payload });
                 break;
+            case 'connection_error':
+                this.authRejected = true;
+                this.disconnect();
+                break;
             case 'error':
                 console.error('Error de suscripción realtime:', message);
                 break;
@@ -122,7 +153,9 @@ export class RealtimeSyncService {
 
     private readonly handleClose = (): void => {
         this.socket = null;
-        this.scheduleReconnect();
+        if (!this.manuallyDisconnected && !this.authRejected) {
+            this.scheduleReconnect();
+        }
     };
 
     private readonly handleError = (): void => {
