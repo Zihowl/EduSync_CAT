@@ -85,7 +85,10 @@ export class RealtimeSyncService {
         this.manuallyDisconnected = true;
         this.reconnectAttempt = 0;
         this.clearReconnectTimer();
+        this.closeSocket();
+    }
 
+    private closeSocket(): void {
         if (this.socket) {
             const old = this.socket;
             this.socket = null;
@@ -145,9 +148,10 @@ export class RealtimeSyncService {
                 break;
             case 'complete':
                 // El servidor terminó la suscripción (p. ej. fallo transitorio o
-                // revocación). Reintentar con backoff: si la sesión está revocada,
-                // el siguiente connection_init la rechazará con No autorizado/Acceso denegado.
-                this.disconnect();
+                // revocación). Reintentar conservando el backoff acumulado: si la
+                // sesión está revocada, el siguiente connection_init la rechazará.
+                this.closeSocket();
+                this.clearReconnectTimer();
                 this.manuallyDisconnected = false;
                 this.scheduleReconnect();
                 break;
