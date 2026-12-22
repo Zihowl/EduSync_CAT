@@ -54,7 +54,7 @@ Plataforma web de administración centralizada diseñada para el cuerpo directiv
 * **Catálogos Institucionales Completos:** Administración de edificios, aulas con capacidades, materias por grado/semestre y directorio docente.
 * **Control y Gobernanza Institucional:** Configuración de ciclo escolar activo, restricción de registros mediante dominios de correo permitidos (ej. `@institucion.edu.mx`) y auditoría de eventos (*Audit Logs*) con búsqueda trigramada en PostgreSQL.
 
-### 2. 📱 EduSync DOG (*Daily Organizer & Guidance*)
+### 2. 📱 EduSync DOG (*Daily Organization Gadget*)
 Aplicación móvil nativa orientada a la comunidad de **estudiantes** y **profesores**, diseñada para ser su asistente diario de organización académica.
 
 * **Consulta de Horarios Dinámicos y en Tiempo Real:** Visualización fluida de materias, horas, docentes y aulas asignadas, sincronizadas automáticamente con los cambios emitidos por CAT.
