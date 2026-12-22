@@ -123,6 +123,21 @@ impl PasswordResetRepository for PgPasswordResetRepository {
         Ok(())
     }
 
+    async fn consume_verified(&self, token: Uuid) -> Result<Option<String>, DomainError> {
+        let email: Option<String> = sqlx::query_scalar(
+            "DELETE FROM password_resets
+             WHERE verification_token = $1
+               AND code_verified = TRUE
+               AND expires_at > NOW()
+             RETURNING email",
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(email)
+    }
+
     async fn delete(&self, id: Uuid) -> Result<(), DomainError> {
         sqlx::query("DELETE FROM password_resets WHERE id = $1")
             .bind(id)

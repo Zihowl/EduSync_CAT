@@ -20,6 +20,7 @@ pub struct SharedTask {
     pub enc_key: String,
     pub scope: String,
     pub title_preview: String,
+    pub owner_unlinked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
 

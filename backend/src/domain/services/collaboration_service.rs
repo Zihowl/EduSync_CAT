@@ -318,15 +318,7 @@ impl CollaborationService {
         user_id: Uuid,
     ) -> Result<Option<&'static str>, DomainError> {
         if task.owner_user_id == user_id {
-            // Si el dueño se desvinculó, ya no participa.
-            // Como no tenemos owner_unlinked_at en SharedTask, lo derivamos
-            // del repo si fuera necesario; por ahora, asumimos que find_shared_task
-            // sigue retornando aunque esté desvinculado. Si está desvinculado,
-            // recipient_status no aplica para él, así que tratamos como no-participante
-            // si el inbox/outbox lo excluyen. Para send_reminder, la SQL ya filtra.
-            // Mantenemos OWNER aquí para flujo de creación, ya que owner_unlinked_at
-            // solo se marca via unlink_owner.
-            return Ok(Some("OWNER"));
+            return Ok(task.owner_unlinked_at.is_none().then_some("OWNER"));
         }
         let status = self.repo.recipient_status(task.id, user_id).await?;
         Ok(match status.as_deref() {

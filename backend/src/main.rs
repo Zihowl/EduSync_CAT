@@ -13,12 +13,12 @@ use backend::adapters::{
 };
 use argon2::{password_hash::SaltString, Argon2, PasswordHasher};
 use async_graphql::http::{playground_source, GraphQLPlaygroundConfig};
-use async_graphql_axum::{GraphQLRequest, GraphQLResponse, GraphQLSubscription};
+use async_graphql_axum::{GraphQLProtocol, GraphQLRequest, GraphQLResponse, GraphQLWebSocket};
 use axum::{
-    extract::{DefaultBodyLimit, State},
-    http::{HeaderValue, StatusCode},
+    extract::{ws::WebSocketUpgrade, DefaultBodyLimit, State},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse},
-    routing::{get, get_service, post},
+    routing::{get, post},
     Extension, Json, Router,
 };
 use backend::config::AppConfig;
@@ -299,10 +299,7 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/health", get(health_handler))
         .merge(graphql_routes)
-        .route(
-            "/graphql/ws",
-            get_service(GraphQLSubscription::new(state.schema.clone())),
-        )
+        .route("/graphql/ws", get(graphql_ws_handler))
         .merge(upload_routes)
         .route("/api/public/schedules", get(public_schedules))
         .layer(Extension(config.clone()))
@@ -388,6 +385,59 @@ async fn graphql_handler(
     }
 
     state.schema.execute(request).await.into()
+}
+
+async fn graphql_ws_handler(
+    State(state): State<AppState>,
+    protocol: GraphQLProtocol,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let schema = state.schema.clone();
+    let config = state.config.clone();
+    let user_repo = state.user_repo.clone();
+    let auth_cache = state.auth_cache.clone();
+
+    ws.protocols(async_graphql::http::ALL_WEBSOCKET_PROTOCOLS)
+        .on_upgrade(move |socket| {
+            GraphQLWebSocket::new(socket, schema, protocol)
+                .on_connection_init(move |value: serde_json::Value| {
+                    let config = config.clone();
+                    let user_repo = user_repo.clone();
+                    let auth_cache = auth_cache.clone();
+                    async move {
+                        let auth_header = value
+                            .as_object()
+                            .and_then(|map| {
+                                map.get("authorization")
+                                    .or_else(|| map.get("Authorization"))
+                            })
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| async_graphql::Error::new("No autorizado"))?;
+                        let mut headers = HeaderMap::new();
+                        let header_value = HeaderValue::from_str(auth_header)
+                            .map_err(|_| async_graphql::Error::new("No autorizado"))?;
+                        headers.insert(axum::http::header::AUTHORIZATION, header_value);
+
+                        let auth_user = read_active_auth_user_from_headers(
+                            &headers,
+                            &config,
+                            user_repo,
+                            Some(&auth_cache),
+                        )
+                        .await
+                        .ok_or_else(|| async_graphql::Error::new("No autorizado"))?;
+
+                        if auth_user.is_credential_change_only() {
+                            return Err(async_graphql::Error::new("Acceso denegado"));
+                        }
+
+                        let mut data = async_graphql::Data::default();
+                        data.insert(auth_user);
+                        Ok(data)
+                    }
+                })
+                .serve()
+        })
 }
 
 async fn graphql_playground(Extension(config): Extension<Arc<AppConfig>>) -> impl IntoResponse {

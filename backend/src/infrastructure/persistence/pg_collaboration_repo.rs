@@ -35,6 +35,7 @@ struct SharedTaskRow {
     enc_key: String,
     scope: String,
     title_preview: String,
+    owner_unlinked_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
 }
 
@@ -47,13 +48,14 @@ impl From<SharedTaskRow> for SharedTask {
             enc_key: v.enc_key,
             scope: v.scope,
             title_preview: v.title_preview,
+            owner_unlinked_at: v.owner_unlinked_at,
             created_at: v.created_at,
         }
     }
 }
 
 const SHARED_TASK_COLUMNS: &str =
-    "id, owner_user_id, ciphertext, enc_key, scope, title_preview, created_at";
+    "id, owner_user_id, ciphertext, enc_key, scope, title_preview, owner_unlinked_at, created_at";
 
 #[async_trait]
 impl CollaborationRepository for PgCollaborationRepository {
@@ -310,6 +312,7 @@ impl CollaborationRepository for PgCollaborationRepository {
                         enc_key,
                         scope,
                         title_preview,
+                        owner_unlinked_at: None,
                         created_at,
                     },
                     status,
@@ -1301,6 +1304,7 @@ fn row_to_inbox_item(
             enc_key,
             scope,
             title_preview,
+            owner_unlinked_at: None,
             created_at,
         },
         status,

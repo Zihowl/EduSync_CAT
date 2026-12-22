@@ -62,6 +62,10 @@ export class RealtimeSyncService {
             return;
         }
 
+        if (!localStorage.getItem('auth_token')) {
+            return;
+        }
+
         if (this.socket && (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)) {
             return;
         }
@@ -76,7 +80,15 @@ export class RealtimeSyncService {
 
     private readonly handleOpen = (): void => {
         this.reconnectAttempt = 0;
-        this.sendJson({ type: 'connection_init' });
+        const token = typeof window !== 'undefined' ? localStorage.getItem('auth_token') : null;
+        if (token) {
+            this.sendJson({
+                type: 'connection_init',
+                payload: { authorization: `Bearer ${token}` },
+            });
+        } else {
+            this.sendJson({ type: 'connection_init' });
+        }
     };
 
     private readonly handleMessage = (event: MessageEvent<string>): void => {
