@@ -14,7 +14,11 @@ pub trait UserFileRepository: Send + Sync {
         ciphertext: &str,
         file_name: &str,
         file_size: i64,
+        encrypted_size: i64,
     ) -> Result<UserFile, DomainError>;
+
+    /// Cuenta cuántos archivos activos (no borrados) tiene un usuario.
+    async fn count_active_for_user(&self, user_id: Uuid) -> Result<i64, DomainError>;
 
     /// Marca un archivo como borrado (tombstone). Devuelve `false` si no existía.
     async fn soft_delete(&self, user_id: Uuid, file_uuid: &str)

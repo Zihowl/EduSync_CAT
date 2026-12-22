@@ -348,6 +348,7 @@ mod tests {
             failed_login_attempts: 0,
             lockout_until: None,
             tokens_invalid_before: None,
+            token_version: 1,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -384,6 +385,7 @@ mod tests {
             role: role.to_string(),
             scope: None,
             issued_at: 0,
+            token_version: 1,
         }
     }
 

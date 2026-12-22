@@ -50,6 +50,14 @@ pub struct Claims {
     /// mantener compatibilidad con tokens previos a este campo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// Versión de sesión del usuario (`users.token_version`) para revocación exacta.
+    /// Los tokens legados sin `tv` se deserializan a `0` para quedar rechazados.
+    #[serde(default = "default_token_version")]
+    pub tv: i32,
+}
+
+fn default_token_version() -> i32 {
+    0
 }
 
 /// Alcance del token de un solo propósito que permite únicamente la mutation
@@ -448,7 +456,7 @@ impl AuthService {
         verification_token: &str,
         new_password: &str,
         new_password_confirmation: &str,
-    ) -> Result<(), DomainError> {
+    ) -> Result<uuid::Uuid, DomainError> {
         let reset_repo = self.password_reset_repo.as_ref().ok_or_else(|| {
             DomainError::Internal(
                 "Restablecimiento no disponible: dependencias no configuradas".into(),
@@ -522,7 +530,7 @@ impl AuthService {
             .await?;
         reset_repo.delete(entry.id).await.ok();
 
-        Ok(())
+        Ok(user.id)
     }
 
     pub async fn validate_user(&self, email: &str, password: &str) -> Result<User, DomainError> {
@@ -652,6 +660,7 @@ impl AuthService {
             exp,
             iat: now.timestamp(),
             scope,
+            tv: user.token_version,
         };
 
         let token = encode(
@@ -769,14 +778,17 @@ impl AuthService {
             return Err(DomainError::BadRequest("La contraseña debe incluir al menos 3 de 4 categorías: mayúsculas, minúsculas, números y símbolos".to_string()));
         }
 
-        if self
-            .verify_user_password(&user, new_password, true)
-            .await
-            .is_ok()
-        {
-            return Err(DomainError::BadRequest(
-                "La nueva contraseña no puede ser igual a la actual".to_string(),
-            ));
+        // Verifica reutilización sin invocar `verify_user_password`, para no
+        // incrementar `failed_login_attempts` ni bloquear cuentas legítimas.
+        if let Ok(parsed) = PasswordHash::new(&user.password_hash) {
+            if Argon2::default()
+                .verify_password(new_password.as_bytes(), &parsed)
+                .is_ok()
+            {
+                return Err(DomainError::BadRequest(
+                    "La nueva contraseña no puede ser igual a la actual".to_string(),
+                ));
+            }
         }
 
         let mut rng = OsRng;
@@ -975,6 +987,7 @@ mod tests {
             failed_login_attempts: 0,
             lockout_until: None,
             tokens_invalid_before: None,
+            token_version: 1,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -1247,6 +1260,7 @@ mod tests {
             exp: (Utc::now() + Duration::seconds(3600)).timestamp(),
             iat: Utc::now().timestamp(),
             scope: None,
+            tv: 1,
         };
         let token =
             crate::adapters::auth::jwt::encode_jwt(&claims, "secret").expect("JWT debe generarse");
@@ -1275,6 +1289,7 @@ mod tests {
             db_max_connections: 50,
             db_min_connections: 5,
             db_test_before_acquire: false,
+            enable_graphql_playground: false,
         };
 
         let auth_user =

@@ -10,6 +10,7 @@ pub struct UserFileType {
     pub ciphertext: String,
     pub file_name: String,
     pub file_size: i64,
+    pub encrypted_size: i64,
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub deleted_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -21,6 +22,7 @@ impl From<UserFile> for UserFileType {
             ciphertext: v.ciphertext,
             file_name: v.file_name,
             file_size: v.file_size,
+            encrypted_size: v.encrypted_size,
             updated_at: v.updated_at,
             deleted_at: v.deleted_at,
         }

@@ -746,6 +746,7 @@ mod tests {
             failed_login_attempts: 0,
             lockout_until: None,
             tokens_invalid_before: None,
+            token_version: 1,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

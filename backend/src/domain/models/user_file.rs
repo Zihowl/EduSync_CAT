@@ -12,6 +12,7 @@ pub struct UserFile {
     pub ciphertext: String,
     pub file_name: String,
     pub file_size: i64,
+    pub encrypted_size: i64,
     pub updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
 }

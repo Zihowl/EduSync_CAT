@@ -19,6 +19,12 @@ use crate::domain::{
 
 /// Máximo de recordatorios por usuario, por tarea, en 24 horas (RQNF-APP-45).
 const MAX_REMINDERS_PER_24H: i64 = 3;
+/// Límite de destinatarios por operación de compartir/reenviar.
+const MAX_SHARE_RECIPIENTS: usize = 50;
+/// Límite de tamaño de ciphertext en tareas compartidas (2 MB).
+const MAX_SHARED_TASK_CIPHERTEXT_BYTES: usize = 2 * 1024 * 1024;
+/// Límite de tamaño de enc_key en tareas compartidas (16 KB).
+const MAX_SHARED_TASK_ENC_KEY_BYTES: usize = 16 * 1024;
 
 /// Servicio de colaboración de tareas: compartir, aceptar/rechazar, recordar,
 /// completar, archivar (RQF-APP-45/46/47 + decisiones de producto 009).
@@ -106,10 +112,25 @@ impl CollaborationService {
                 "La tarea compartida no puede estar vacía".to_string(),
             ));
         }
+        if ciphertext.len() > MAX_SHARED_TASK_CIPHERTEXT_BYTES {
+            return Err(DomainError::BadRequest(
+                "La tarea compartida excede el tamaño máximo permitido".to_string(),
+            ));
+        }
+        if enc_key.len() > MAX_SHARED_TASK_ENC_KEY_BYTES {
+            return Err(DomainError::BadRequest(
+                "La clave de cifrado excede el tamaño máximo permitido".to_string(),
+            ));
+        }
         if recipient_ids.is_empty() {
             return Err(DomainError::BadRequest(
                 "Debes seleccionar al menos un compañero".to_string(),
             ));
+        }
+        if recipient_ids.len() > MAX_SHARE_RECIPIENTS {
+            return Err(DomainError::BadRequest(format!(
+                "No puedes compartir con más de {MAX_SHARE_RECIPIENTS} compañeros a la vez"
+            )));
         }
 
         let mut unique: Vec<Uuid> = Vec::new();
@@ -476,6 +497,11 @@ impl CollaborationService {
             return Err(DomainError::BadRequest(
                 "Debes seleccionar al menos un compañero".to_string(),
             ));
+        }
+        if recipient_ids.len() > MAX_SHARE_RECIPIENTS {
+            return Err(DomainError::BadRequest(format!(
+                "No puedes reenviar a más de {MAX_SHARE_RECIPIENTS} compañeros a la vez"
+            )));
         }
         // Validar que todos los recipients sean activos / no admin.
         for id in recipient_ids {

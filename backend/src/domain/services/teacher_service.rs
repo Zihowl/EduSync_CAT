@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::adapters::auth::middleware::AuthUserCache;
 use crate::domain::{
     errors::DomainError,
     models::{teacher::Teacher, user::UserRole},
@@ -17,6 +18,7 @@ pub struct TeacherService {
     repo: Arc<dyn TeacherRepository>,
     allowed_domain_repo: Arc<dyn AllowedDomainRepository>,
     user_repo: Option<Arc<dyn UserRepository>>,
+    auth_cache: Option<Arc<AuthUserCache>>,
 }
 
 impl TeacherService {
@@ -28,6 +30,7 @@ impl TeacherService {
             repo,
             allowed_domain_repo,
             user_repo: None,
+            auth_cache: None,
         }
     }
 
@@ -35,6 +38,12 @@ impl TeacherService {
     /// cuando el catálogo de docentes cambia.
     pub fn with_user_repo(mut self, user_repo: Arc<dyn UserRepository>) -> Self {
         self.user_repo = Some(user_repo);
+        self
+    }
+
+    /// Inyecta la caché de autenticación para invalidar sesiones cuando cambia el rol.
+    pub fn with_auth_cache(mut self, auth_cache: Arc<AuthUserCache>) -> Self {
+        self.auth_cache = Some(auth_cache);
         self
     }
 
@@ -48,6 +57,8 @@ impl TeacherService {
             if user.role == UserRole::Student {
                 if let Err(err) = user_repo.update_role(user.id, UserRole::Teacher.as_str()).await {
                     tracing::warn!(error = %err, "No se pudo ascender el rol a Docente");
+                } else if let Some(cache) = self.auth_cache.as_ref() {
+                    cache.invalidate(&user.id).await;
                 }
             }
         }
@@ -66,6 +77,8 @@ impl TeacherService {
             if user.role == UserRole::Teacher {
                 if let Err(err) = user_repo.update_role(user.id, UserRole::Student.as_str()).await {
                     tracing::warn!(error = %err, "No se pudo regresar el rol a Alumno");
+                } else if let Some(cache) = self.auth_cache.as_ref() {
+                    cache.invalidate(&user.id).await;
                 }
             }
         }

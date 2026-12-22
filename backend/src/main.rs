@@ -15,8 +15,8 @@ use argon2::{password_hash::SaltString, Argon2, PasswordHasher};
 use async_graphql::http::{playground_source, GraphQLPlaygroundConfig};
 use async_graphql_axum::{GraphQLRequest, GraphQLResponse, GraphQLSubscription};
 use axum::{
-    extract::State,
-    http::HeaderValue,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderValue, StatusCode},
     response::{Html, IntoResponse},
     routing::{get, get_service, post},
     Extension, Json, Router,
@@ -69,6 +69,7 @@ use std::time::Duration;
 use backend::AppState;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
+use tower_http::limit::RequestBodyLimitLayer;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -178,9 +179,12 @@ async fn main() -> anyhow::Result<()> {
         user_repo.clone(),
         school_year_repo.clone(),
     ));
+    let auth_cache = Arc::new(AuthUserCache::new());
+
     let teacher_service = Arc::new(
         TeacherService::new(teacher_repo.clone(), allowed_domain_repo.clone())
-            .with_user_repo(user_repo.clone()),
+            .with_user_repo(user_repo.clone())
+            .with_auth_cache(auth_cache.clone()),
     );
     let subject_service = Arc::new(SubjectService::new(subject_repo.clone()));
     let building_service = Arc::new(BuildingService::new(building_repo.clone()));
@@ -239,7 +243,7 @@ async fn main() -> anyhow::Result<()> {
 
     spawn_audit_retention_task(audit_log_repo.clone());
 
-    let schema = build_schema()
+    let mut schema_builder = build_schema()
         .data(auth_service.clone())
         .data(user_service.clone())
         .data(config_service.clone())
@@ -255,9 +259,11 @@ async fn main() -> anyhow::Result<()> {
         .data(collaboration_service.clone())
         .data(config.clone())
         .data(realtime.clone())
-        .finish();
-
-    let auth_cache = Arc::new(AuthUserCache::new());
+        .data(auth_cache.clone());
+    if !config.enable_graphql_playground {
+        schema_builder = schema_builder.disable_introspection();
+    }
+    let schema = schema_builder.finish();
 
     let state = AppState {
         config: config.clone(),
@@ -275,20 +281,35 @@ async fn main() -> anyhow::Result<()> {
 
     let cors = build_cors_layer(&config.cors_origin)?;
 
-    let app = Router::new()
-        .route("/health", get(health_handler))
+    const GRAPHQL_BODY_LIMIT_BYTES: usize = 12 * 1024 * 1024;
+    const UPLOAD_BODY_LIMIT_BYTES: usize = 11 * 1024 * 1024;
+
+    let graphql_routes = Router::new()
         .route("/graphql", post(graphql_handler).get(graphql_playground))
-        .route(
-            "/graphql/ws",
-            get_service(GraphQLSubscription::new(state.schema.clone())),
-        )
+        .layer(RequestBodyLimitLayer::new(GRAPHQL_BODY_LIMIT_BYTES));
+
+    let upload_routes = Router::new()
         .route("/api/academic/upload-schedule", post(upload_schedule))
         .route(
             "/api/academic/upload-schedule/preview",
             post(preview_schedule_upload),
         )
+        .layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT_BYTES));
+
+    let app = Router::new()
+        .route("/health", get(health_handler))
+        .merge(graphql_routes)
+        .route(
+            "/graphql/ws",
+            get_service(GraphQLSubscription::new(state.schema.clone())),
+        )
+        .merge(upload_routes)
         .route("/api/public/schedules", get(public_schedules))
         .layer(Extension(config.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            config.clone(),
+            security_headers_middleware,
+        ))
         .layer(cors)
         .layer(CompressionLayer::new())
         .with_state(state);
@@ -300,6 +321,49 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+async fn security_headers_middleware(
+    State(config): State<Arc<AppConfig>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let is_playground_request = req.method() == axum::http::Method::GET
+        && req.uri().path() == "/graphql"
+        && config.enable_graphql_playground;
+
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        axum::http::header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        axum::http::header::STRICT_TRANSPORT_SECURITY,
+        HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+    );
+    let csp = if is_playground_request {
+        "default-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net https://fonts.googleapis.com https://fonts.gstatic.com; img-src 'self' data: https://cdn.jsdelivr.net; frame-ancestors 'none'"
+    } else {
+        "default-src 'self'; frame-ancestors 'none'"
+    };
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(csp),
+    );
+    headers.insert(
+        axum::http::header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    response
 }
 
 async fn health_handler() -> Json<serde_json::Value> {
@@ -326,8 +390,11 @@ async fn graphql_handler(
     state.schema.execute(request).await.into()
 }
 
-async fn graphql_playground() -> impl IntoResponse {
-    Html(playground_source(GraphQLPlaygroundConfig::new("/graphql")))
+async fn graphql_playground(Extension(config): Extension<Arc<AppConfig>>) -> impl IntoResponse {
+    if !config.enable_graphql_playground {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Html(playground_source(GraphQLPlaygroundConfig::new("/graphql"))).into_response()
 }
 
 // Checa si la base de datos tiene usuarios. Si no tiene, o si solo tiene un usuario
@@ -488,4 +555,97 @@ fn spawn_audit_retention_task(audit_repo: Arc<dyn AuditLogRepository>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_config(enable_graphql_playground: bool) -> Arc<AppConfig> {
+        Arc::new(AppConfig {
+            app_host: "127.0.0.1".into(),
+            app_port: 3000,
+            database_url: String::new(),
+            jwt_secret: "test".into(),
+            jwt_expires_in_secs: 3600,
+            cors_origin: "*".into(),
+            brevo_api_key: String::new(),
+            brevo_sender_email: String::new(),
+            brevo_sender_name: String::new(),
+            genesis_super_admin_email: String::new(),
+            genesis_super_admin_password: String::new(),
+            genesis_super_admin_name: String::new(),
+            fcm_service_account_path: String::new(),
+            fcm_project_id: String::new(),
+            db_max_connections: 1,
+            db_min_connections: 1,
+            db_test_before_acquire: false,
+            enable_graphql_playground,
+        })
+    }
+
+    async fn spawn_test_router(config: Arc<AppConfig>) -> String {
+        let app = Router::new()
+            .route(
+                "/graphql",
+                get(graphql_playground).post(|| async { StatusCode::OK }),
+            )
+            .layer(Extension(config.clone()))
+            .layer(axum::middleware::from_fn_with_state(
+                config,
+                security_headers_middleware,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn playground_csp_applies_only_when_enabled_on_get_graphql() {
+        let client = reqwest::Client::new();
+
+        // Flag encendido: GET /graphql usa CSP relajada, POST /graphql usa CSP estricta
+        let base_on = spawn_test_router(make_config(true)).await;
+        let get_res = client.get(format!("{base_on}/graphql")).send().await.unwrap();
+        assert_eq!(get_res.status(), reqwest::StatusCode::OK);
+        let get_csp = get_res
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(get_csp.contains("cdn.jsdelivr.net"));
+
+        let post_res = client
+            .post(format!("{base_on}/graphql"))
+            .send()
+            .await
+            .unwrap();
+        let post_csp = post_res
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(post_csp, "default-src 'self'; frame-ancestors 'none'");
+
+        // Flag apagado: GET /graphql devuelve 404 con CSP estricta
+        let base_off = spawn_test_router(make_config(false)).await;
+        let off_res = client
+            .get(format!("{base_off}/graphql"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(off_res.status(), reqwest::StatusCode::NOT_FOUND);
+        let off_csp = off_res
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(off_csp, "default-src 'self'; frame-ancestors 'none'");
+    }
 }

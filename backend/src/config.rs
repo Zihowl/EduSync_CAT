@@ -24,6 +24,8 @@ pub struct AppConfig {
     pub db_min_connections: u32,
     /// Verificar la conexión con un ping antes de prestarla del pool.
     pub db_test_before_acquire: bool,
+    /// Habilita GraphQL Playground e introspección en `GET /graphql` (false por defecto).
+    pub enable_graphql_playground: bool,
 }
 
 impl AppConfig {
@@ -48,6 +50,9 @@ impl AppConfig {
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(5);
         let db_test_before_acquire = env::var("DB_TEST_BEFORE_ACQUIRE")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        let enable_graphql_playground = env::var("ENABLE_GRAPHQL_PLAYGROUND")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
 
@@ -76,6 +81,7 @@ impl AppConfig {
             db_max_connections,
             db_min_connections,
             db_test_before_acquire,
+            enable_graphql_playground,
         }
     }
 

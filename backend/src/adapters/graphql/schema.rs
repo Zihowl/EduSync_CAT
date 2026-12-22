@@ -60,7 +60,13 @@ pub struct MergedMutation(
 pub type AppSchema = Schema<MergedQuery, MergedMutation, RealtimeSubscription>;
 
 pub fn to_gql_error(err: DomainError) -> GqlError {
-    GqlError::new(err.msg())
+    match err {
+        DomainError::Internal(detail) => {
+            tracing::error!(error = %detail, "Error interno en resolver GraphQL");
+            GqlError::new("Error interno del servidor")
+        }
+        other => GqlError::new(other.msg()),
+    }
 }
 
 pub fn build_schema(
@@ -70,4 +76,22 @@ pub fn build_schema(
         MergedMutation::default(),
         RealtimeSubscription::default(),
     )
+    .limit_depth(12)
+    .limit_complexity(200)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_gql_error_redacts_internal_details() {
+        let err = to_gql_error(DomainError::Internal(
+            "password authentication failed for user postgres".into(),
+        ));
+        assert_eq!(err.message, "Error interno del servidor");
+
+        let bad = to_gql_error(DomainError::BadRequest("Campo inválido".into()));
+        assert_eq!(bad.message, "Campo inválido");
+    }
 }

@@ -17,6 +17,15 @@ pub struct JwtClaims {
     /// mantener compatibilidad con tokens emitidos antes de este campo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// Versión de sesión del usuario. Debe coincidir con `users.token_version`.
+    /// Los tokens legados sin `tv` se deserializan a `0` para quedar rechazados
+    /// frente a `users.token_version >= 1`.
+    #[serde(default = "default_token_version")]
+    pub tv: i32,
+}
+
+fn default_token_version() -> i32 {
+    0
 }
 
 #[allow(dead_code)]
