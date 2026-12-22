@@ -13,6 +13,8 @@ use crate::{
 #[derive(Default)]
 pub struct BackupMutation;
 
+const MAX_BACKUP_CIPHERTEXT_BYTES: usize = 10 * 1024 * 1024;
+
 #[Object]
 impl BackupMutation {
     /// Sube (crea o reemplaza) el respaldo cifrado del usuario autenticado.
@@ -25,6 +27,11 @@ impl BackupMutation {
         let user = require_auth(ctx)?;
         if ciphertext.trim().is_empty() {
             return Err(async_graphql::Error::new("El respaldo no puede estar vacío"));
+        }
+        if ciphertext.len() > MAX_BACKUP_CIPHERTEXT_BYTES {
+            return Err(async_graphql::Error::new(
+                "El respaldo excede el tamaño máximo permitido (10 MB)",
+            ));
         }
         let repo = ctx.data::<Arc<dyn UserBackupRepository>>()?;
         repo.upsert(user.user_id, &ciphertext)

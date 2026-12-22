@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     adapters::{
-        auth::middleware::require_super_admin,
+        auth::middleware::{require_super_admin, AuthUserCache},
         graphql::{
             audit::record_admin_audit,
             inputs::user_input::CreateAdminInput,
@@ -79,6 +79,9 @@ impl UserMutation {
             .map(UserType::from);
 
         if result.is_ok() {
+            if let Ok(cache) = ctx.data::<Arc<AuthUserCache>>() {
+                cache.invalidate(&target_user_id).await;
+            }
             if let Ok(user) = &result {
                 record_admin_audit(
                     ctx,
@@ -157,6 +160,9 @@ impl UserMutation {
             .map(UserType::from);
 
         if result.is_ok() {
+            if let Ok(cache) = ctx.data::<Arc<AuthUserCache>>() {
+                cache.invalidate(&target_user_id).await;
+            }
             if let Ok(user) = &result {
                 record_admin_audit(
                     ctx,
@@ -235,6 +241,9 @@ impl UserMutation {
             .map(|(user, _temp_password)| UserType::from(user));
 
         if result.is_ok() {
+            if let Ok(cache) = ctx.data::<Arc<AuthUserCache>>() {
+                cache.invalidate(&target_user_id).await;
+            }
             if let Ok(user) = &result {
                 record_admin_audit(
                     ctx,
@@ -275,6 +284,9 @@ impl UserMutation {
             .map(|(user, _temp_password)| UserType::from(user));
 
         if result.is_ok() {
+            if let Ok(cache) = ctx.data::<Arc<AuthUserCache>>() {
+                cache.invalidate(&target_user_id).await;
+            }
             if let Ok(user) = &result {
                 record_admin_audit(
                     ctx,

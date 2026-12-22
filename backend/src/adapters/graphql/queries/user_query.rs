@@ -4,7 +4,7 @@ use async_graphql::{Context, Error as GqlError, Object};
 
 use crate::{
     adapters::{
-        auth::middleware::{require_admin, AuthUser},
+        auth::middleware::{require_admin, require_auth},
         graphql::{schema::to_gql_error, types::user_type::UserType},
     },
     domain::{models::user::UserRole, services::user_service::UserService},
@@ -40,10 +40,7 @@ impl UserQuery {
 
     #[graphql(name = "VerifySession")]
     async fn verify_session(&self, ctx: &Context<'_>) -> async_graphql::Result<UserType> {
-        let auth_user = ctx
-            .data_opt::<AuthUser>()
-            .cloned()
-            .ok_or_else(|| GqlError::new("No autorizado"))?;
+        let auth_user = require_auth(ctx)?;
 
         let svc = ctx.data::<Arc<UserService>>()?;
 

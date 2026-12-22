@@ -72,10 +72,10 @@ pub async fn upload_schedule(
 
 pub async fn preview_schedule_upload(
     State(state): State<AppState>,
-    _headers: HeaderMap,
+    headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Result<Json<UploadPreviewResponse>, (axum::http::StatusCode, String)> {
-    // let _auth_user = authorize_admin(&headers, &state).await?;
+    let _auth_user = authorize_admin(&headers, &state).await?;
     let bytes = extract_uploaded_file(&mut multipart).await?;
 
     let excel_service: Arc<ExcelService> = state.excel_service.clone();
@@ -106,7 +106,7 @@ async fn authorize_admin(
         "No autorizado".to_string(),
     ))?;
 
-    if !auth_user.is_admin_horarios() {
+    if auth_user.is_credential_change_only() || !auth_user.is_admin_horarios() {
         return Err((
             axum::http::StatusCode::FORBIDDEN,
             "Solo ADMIN_HORARIOS puede subir horarios".to_string(),
@@ -115,6 +115,8 @@ async fn authorize_admin(
 
     Ok(auth_user)
 }
+
+const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 
 async fn extract_uploaded_file(
     multipart: &mut Multipart,
@@ -135,6 +137,12 @@ async fn extract_uploaded_file(
                     format!("Archivo inválido: {e}"),
                 )
             })?;
+            if data.len() > MAX_UPLOAD_BYTES {
+                return Err((
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    "El archivo excede el tamaño máximo permitido (10 MB)".to_string(),
+                ));
+            }
             file_bytes = Some(data.to_vec());
             break;
         }

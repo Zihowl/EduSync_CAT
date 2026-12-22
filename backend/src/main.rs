@@ -239,6 +239,8 @@ async fn main() -> anyhow::Result<()> {
 
     spawn_audit_retention_task(audit_log_repo.clone());
 
+    let auth_cache = Arc::new(AuthUserCache::new());
+
     let schema = build_schema()
         .data(auth_service.clone())
         .data(user_service.clone())
@@ -255,9 +257,8 @@ async fn main() -> anyhow::Result<()> {
         .data(collaboration_service.clone())
         .data(config.clone())
         .data(realtime.clone())
+        .data(auth_cache.clone())
         .finish();
-
-    let auth_cache = Arc::new(AuthUserCache::new());
 
     let state = AppState {
         config: config.clone(),
@@ -289,6 +290,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/public/schedules", get(public_schedules))
         .layer(Extension(config.clone()))
+        .layer(axum::middleware::from_fn(security_headers_middleware))
         .layer(cors)
         .layer(CompressionLayer::new())
         .with_state(state);
@@ -300,6 +302,27 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+async fn security_headers_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        axum::http::header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    response
 }
 
 async fn health_handler() -> Json<serde_json::Value> {

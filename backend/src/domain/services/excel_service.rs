@@ -702,7 +702,7 @@ fn parse_time_minutes(value: &str) -> i32 {
 }
 
 fn parse_uploaded_schedule_table(file: &[u8]) -> Result<ParsedScheduleTable, DomainError> {
-    match open_workbook_auto_from_rs(Cursor::new(file.to_vec())) {
+    match open_workbook_auto_from_rs(Cursor::new(file)) {
         Ok(mut workbook) => {
             let sheet_name = workbook
                 .sheet_names()

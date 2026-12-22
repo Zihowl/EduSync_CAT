@@ -769,14 +769,17 @@ impl AuthService {
             return Err(DomainError::BadRequest("La contraseña debe incluir al menos 3 de 4 categorías: mayúsculas, minúsculas, números y símbolos".to_string()));
         }
 
-        if self
-            .verify_user_password(&user, new_password, true)
-            .await
-            .is_ok()
-        {
-            return Err(DomainError::BadRequest(
-                "La nueva contraseña no puede ser igual a la actual".to_string(),
-            ));
+        // Verifica reutilización sin invocar `verify_user_password`, para no
+        // incrementar `failed_login_attempts` ni bloquear cuentas legítimas.
+        if let Ok(parsed) = PasswordHash::new(&user.password_hash) {
+            if Argon2::default()
+                .verify_password(new_password.as_bytes(), &parsed)
+                .is_ok()
+            {
+                return Err(DomainError::BadRequest(
+                    "La nueva contraseña no puede ser igual a la actual".to_string(),
+                ));
+            }
         }
 
         let mut rng = OsRng;

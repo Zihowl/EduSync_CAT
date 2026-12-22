@@ -4,7 +4,7 @@ use async_graphql::{Context, Object};
 
 use crate::{
     adapters::{
-        auth::middleware::AuthUser,
+        auth::middleware::{AuthUser, AuthUserCache},
         graphql::{
             inputs::auth_input::{
                 ChangeCredentialsInput, CompletePasswordResetInput, LoginInput, LoginPlatform,
@@ -216,6 +216,10 @@ impl AuthMutation {
             .change_credentials(auth_user.user_id, &input.new_email, &input.new_password)
             .await
             .map_err(to_gql_error)?;
+
+        if let Ok(cache) = ctx.data::<Arc<AuthUserCache>>() {
+            cache.invalidate(&auth_user.user_id).await;
+        }
 
         Ok(user.into())
     }

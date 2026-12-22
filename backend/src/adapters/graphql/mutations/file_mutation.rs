@@ -16,6 +16,8 @@ use crate::{
 #[derive(Default)]
 pub struct FileMutation;
 
+const MAX_USER_FILE_CIPHERTEXT_BYTES: usize = 10 * 1024 * 1024;
+
 #[Object]
 impl FileMutation {
     /// Sube (crea o reemplaza) un archivo adjunto cifrado del usuario autenticado.
@@ -32,13 +34,19 @@ impl FileMutation {
         if input.ciphertext.trim().is_empty() {
             return Err(async_graphql::Error::new("El archivo no puede estar vacío"));
         }
+        if input.ciphertext.len() > MAX_USER_FILE_CIPHERTEXT_BYTES {
+            return Err(async_graphql::Error::new(
+                "El archivo excede el tamaño máximo permitido (10 MB)",
+            ));
+        }
+        let server_file_size = input.ciphertext.len() as i64;
         let repo = ctx.data::<Arc<dyn UserFileRepository>>()?;
         repo.upsert(
             user.user_id,
             input.file_uuid.trim(),
             &input.ciphertext,
             &input.file_name,
-            input.file_size,
+            server_file_size,
         )
         .await
         .map(Into::into)

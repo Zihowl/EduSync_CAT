@@ -69,9 +69,11 @@ pub struct CachedAuthValidation {
 
 /// Caché en memoria de corta duración (TTL) para evitar saturar PostgreSQL
 /// con verificaciones de sesión repetitivas en cada petición HTTP.
+/// La clave incluye `(user_id, scope)` para impedir que un token acotado
+/// (`credential_change`) reutilice una entrada cacheada de sesión completa.
 #[derive(Default)]
 pub struct AuthUserCache {
-    entries: RwLock<HashMap<Uuid, CachedAuthValidation>>,
+    entries: RwLock<HashMap<(Uuid, Option<String>), CachedAuthValidation>>,
 }
 
 impl AuthUserCache {
@@ -79,10 +81,15 @@ impl AuthUserCache {
         Self::default()
     }
 
-    pub async fn get(&self, user_id: &Uuid, token_issued_at: i64) -> Option<AuthUser> {
+    pub async fn get(
+        &self,
+        user_id: &Uuid,
+        scope: &Option<String>,
+        token_issued_at: i64,
+    ) -> Option<AuthUser> {
         let read = self.entries.read().await;
-        if let Some(cached) = read.get(user_id) {
-            if Instant::now() < cached.expires_at && cached.auth_user.issued_at >= token_issued_at {
+        if let Some(cached) = read.get(&(*user_id, scope.clone())) {
+            if Instant::now() < cached.expires_at && cached.auth_user.issued_at == token_issued_at {
                 return Some(cached.auth_user.clone());
             }
         }
@@ -95,8 +102,9 @@ impl AuthUserCache {
             let now = Instant::now();
             write.retain(|_, v| v.expires_at > now);
         }
+        let key = (user_id, auth_user.scope.clone());
         write.insert(
-            user_id,
+            key,
             CachedAuthValidation {
                 auth_user,
                 expires_at: Instant::now() + ttl,
@@ -104,9 +112,10 @@ impl AuthUserCache {
         );
     }
 
+    /// Elimina todas las entradas cacheadas de un usuario (sin importar el alcance).
     pub async fn invalidate(&self, user_id: &Uuid) {
         let mut write = self.entries.write().await;
-        write.remove(user_id);
+        write.retain(|(id, _), _| id != user_id);
     }
 }
 
@@ -120,7 +129,10 @@ pub async fn read_active_auth_user_from_headers(
 
     // 1. Fast-Path: Retorna de inmediato si la sesión ya fue validada recientemente
     if let Some(cache) = auth_cache {
-        if let Some(cached_user) = cache.get(&auth_user.user_id, auth_user.issued_at).await {
+        if let Some(cached_user) = cache
+            .get(&auth_user.user_id, &auth_user.scope, auth_user.issued_at)
+            .await
+        {
             return Some(cached_user);
         }
     }
@@ -135,9 +147,9 @@ pub async fn read_active_auth_user_from_headers(
             tokens_invalid_before,
             ..
         })) => {
-            // Rechaza tokens emitidos antes de un cambio de credenciales
+            // Rechaza tokens emitidos antes o en el mismo segundo de un cambio de credenciales
             if let Some(invalid_before) = tokens_invalid_before {
-                if auth_user.issued_at < invalid_before.timestamp() {
+                if auth_user.issued_at <= invalid_before.timestamp() {
                     return None;
                 }
             }
