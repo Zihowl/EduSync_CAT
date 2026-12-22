@@ -143,6 +143,11 @@ export class RealtimeSyncService {
                 this.authRejected = true;
                 this.disconnect();
                 break;
+            case 'complete':
+                // El servidor cerró la suscripción (p. ej. revocación o expiración);
+                // desconectar para no mantener un socket zombi sin suscripción activa.
+                this.disconnect();
+                break;
             case 'error':
                 console.error('Error de suscripción realtime:', message);
                 break;
@@ -151,8 +156,18 @@ export class RealtimeSyncService {
         }
     };
 
-    private readonly handleClose = (): void => {
+    private readonly handleClose = (event: CloseEvent): void => {
         this.socket = null;
+        // En graphql-transport-ws, un fallo en on_connection_init responde con
+        // Close(1002, "No autorizado" | "Acceso denegado") en lugar de connection_error.
+        if (
+            event.code === 1002 ||
+            event.reason === 'No autorizado' ||
+            event.reason === 'Acceso denegado'
+        ) {
+            this.authRejected = true;
+            return;
+        }
         if (!this.manuallyDisconnected && !this.authRejected) {
             this.scheduleReconnect();
         }

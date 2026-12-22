@@ -118,7 +118,7 @@ impl RealtimeSubscription {
         &self,
         ctx: &Context<'_>,
     ) -> async_graphql::Result<Pin<Box<dyn Stream<Item = RealtimeEvent> + Send>>> {
-        let viewer = ctx
+        let mut viewer = ctx
             .data_opt::<WsViewer>()
             .cloned()
             .unwrap_or_else(|| WsViewer {
@@ -135,6 +135,13 @@ impl RealtimeSubscription {
 
         let user_repo = ctx.data_opt::<Arc<dyn UserRepository>>().cloned();
         let auth_cache = ctx.data_opt::<Arc<AuthUserCache>>().cloned();
+
+        // Validación eager en cada subscribe: impide esquivar la revalidación de 30 s
+        // rotando suscripciones dentro de la misma conexión WebSocket.
+        if !revalidate_viewer(&mut viewer, user_repo.as_ref(), auth_cache.as_ref()).await {
+            return Err(async_graphql::Error::new("No autorizado"));
+        }
+
         let broadcaster = ctx.data_unchecked::<Arc<RealtimeBroadcaster>>().clone();
         let receiver = broadcaster.subscribe();
         let recheck_interval = Duration::from_secs(30);
@@ -159,48 +166,25 @@ impl RealtimeSubscription {
             loop {
                 match st.receiver.recv().await {
                     Ok(event) => {
-                        // Verifica expiración del JWT en conexiones autenticadas
                         if let Some(exp) = st.viewer.token_exp {
                             if Utc::now().timestamp() >= exp {
                                 return None;
                             }
                         }
 
-                        // Revalida estado activo, token_version y rol periódicamente
-                        if let (Some(current_user), Some(repo)) =
-                            (st.viewer.user.clone(), st.user_repo.as_ref())
+                        if st.viewer.user.is_some()
+                            && st.last_checked.elapsed() >= recheck_interval
                         {
-                            if st.last_checked.elapsed() >= recheck_interval {
-                                let fresh = match st.auth_cache.as_ref() {
-                                    Some(cache) => match cache
-                                        .get(
-                                            &current_user.user_id,
-                                            &current_user.scope,
-                                            current_user.issued_at,
-                                            current_user.token_version,
-                                        )
-                                        .await
-                                    {
-                                        Some(u) => Some(u),
-                                        None => fetch_and_validate_user(
-                                            repo,
-                                            st.auth_cache.as_ref(),
-                                            &current_user,
-                                        )
-                                        .await,
-                                    },
-                                    None => {
-                                        fetch_and_validate_user(repo, None, &current_user).await
-                                    }
-                                };
-                                match fresh {
-                                    Some(updated) => {
-                                        st.viewer.user = Some(updated);
-                                        st.last_checked = Instant::now();
-                                    }
-                                    None => return None,
-                                }
+                            if !revalidate_viewer(
+                                &mut st.viewer,
+                                st.user_repo.as_ref(),
+                                st.auth_cache.as_ref(),
+                            )
+                            .await
+                            {
+                                return None;
                             }
+                            st.last_checked = Instant::now();
                         }
 
                         let filtered =
@@ -215,6 +199,49 @@ impl RealtimeSubscription {
                 }
             }
         })))
+    }
+}
+
+async fn revalidate_viewer(
+    viewer: &mut WsViewer,
+    user_repo: Option<&Arc<dyn UserRepository>>,
+    auth_cache: Option<&Arc<AuthUserCache>>,
+) -> bool {
+    if let Some(exp) = viewer.token_exp {
+        if Utc::now().timestamp() >= exp {
+            return false;
+        }
+    }
+
+    let Some(current_user) = viewer.user.clone() else {
+        return true;
+    };
+    let Some(repo) = user_repo else {
+        return true;
+    };
+
+    let fresh = match auth_cache {
+        Some(cache) => match cache
+            .get(
+                &current_user.user_id,
+                &current_user.scope,
+                current_user.issued_at,
+                current_user.token_version,
+            )
+            .await
+        {
+            Some(u) => Some(u),
+            None => fetch_and_validate_user(repo, Some(cache), &current_user).await,
+        },
+        None => fetch_and_validate_user(repo, None, &current_user).await,
+    };
+
+    match fresh {
+        Some(updated) => {
+            viewer.user = Some(updated);
+            true
+        }
+        None => false,
     }
 }
 

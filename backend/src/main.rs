@@ -388,6 +388,24 @@ async fn graphql_handler(
     state.schema.execute(request).await.into()
 }
 
+fn parse_ws_authorization(
+    value: &serde_json::Value,
+) -> Result<Option<&str>, async_graphql::Error> {
+    let Some(map) = value.as_object() else {
+        return Ok(None);
+    };
+    let Some(raw) = map.get("authorization").or_else(|| map.get("Authorization")) else {
+        // Clave ausente: conexión anónima permitida (solo Schedules).
+        return Ok(None);
+    };
+    let header = raw
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.starts_with("Bearer "))
+        .ok_or_else(|| async_graphql::Error::new("No autorizado"))?;
+    Ok(Some(header))
+}
+
 async fn graphql_ws_handler(
     State(state): State<AppState>,
     protocol: GraphQLProtocol,
@@ -406,15 +424,7 @@ async fn graphql_ws_handler(
                     let user_repo = user_repo.clone();
                     let auth_cache = auth_cache.clone();
                     async move {
-                        let raw_auth = value
-                            .as_object()
-                            .and_then(|map| {
-                                map.get("authorization")
-                                    .or_else(|| map.get("Authorization"))
-                            })
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
+                        let raw_auth = parse_ws_authorization(&value)?;
 
                         let mut data = async_graphql::Data::default();
                         let Some(auth_header) = raw_auth else {
@@ -722,5 +732,20 @@ mod tests {
             .to_str()
             .unwrap();
         assert_eq!(off_csp, "default-src 'self'; frame-ancestors 'none'");
+    }
+
+    #[test]
+    fn parse_ws_authorization_rejects_malformed_and_allows_absent() {
+        assert_eq!(parse_ws_authorization(&serde_json::json!({})).unwrap(), None);
+        assert_eq!(
+            parse_ws_authorization(&serde_json::json!({ "authorization": "Bearer abc" })).unwrap(),
+            Some("Bearer abc")
+        );
+        assert!(parse_ws_authorization(&serde_json::json!({ "authorization": null })).is_err());
+        assert!(parse_ws_authorization(&serde_json::json!({ "authorization": "" })).is_err());
+        assert!(parse_ws_authorization(&serde_json::json!({ "authorization": 123 })).is_err());
+        assert!(
+            parse_ws_authorization(&serde_json::json!({ "Authorization": "Basic xyz" })).is_err()
+        );
     }
 }
