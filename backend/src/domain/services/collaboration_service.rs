@@ -23,6 +23,8 @@ const MAX_REMINDERS_PER_24H: i64 = 3;
 const MAX_SHARE_RECIPIENTS: usize = 50;
 /// Límite de tamaño de ciphertext en tareas compartidas (2 MB).
 const MAX_SHARED_TASK_CIPHERTEXT_BYTES: usize = 2 * 1024 * 1024;
+/// Límite de tamaño de enc_key en tareas compartidas (16 KB).
+const MAX_SHARED_TASK_ENC_KEY_BYTES: usize = 16 * 1024;
 
 /// Servicio de colaboración de tareas: compartir, aceptar/rechazar, recordar,
 /// completar, archivar (RQF-APP-45/46/47 + decisiones de producto 009).
@@ -113,6 +115,11 @@ impl CollaborationService {
         if ciphertext.len() > MAX_SHARED_TASK_CIPHERTEXT_BYTES {
             return Err(DomainError::BadRequest(
                 "La tarea compartida excede el tamaño máximo permitido".to_string(),
+            ));
+        }
+        if enc_key.len() > MAX_SHARED_TASK_ENC_KEY_BYTES {
+            return Err(DomainError::BadRequest(
+                "La clave de cifrado excede el tamaño máximo permitido".to_string(),
             ));
         }
         if recipient_ids.is_empty() {

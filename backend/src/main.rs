@@ -15,8 +15,8 @@ use argon2::{password_hash::SaltString, Argon2, PasswordHasher};
 use async_graphql::http::{playground_source, GraphQLPlaygroundConfig};
 use async_graphql_axum::{GraphQLRequest, GraphQLResponse, GraphQLSubscription};
 use axum::{
-    extract::State,
-    http::HeaderValue,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderValue, StatusCode},
     response::{Html, IntoResponse},
     routing::{get, get_service, post},
     Extension, Json, Router,
@@ -69,6 +69,7 @@ use std::time::Duration;
 use backend::AppState;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
+use tower_http::limit::RequestBodyLimitLayer;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -178,9 +179,12 @@ async fn main() -> anyhow::Result<()> {
         user_repo.clone(),
         school_year_repo.clone(),
     ));
+    let auth_cache = Arc::new(AuthUserCache::new());
+
     let teacher_service = Arc::new(
         TeacherService::new(teacher_repo.clone(), allowed_domain_repo.clone())
-            .with_user_repo(user_repo.clone()),
+            .with_user_repo(user_repo.clone())
+            .with_auth_cache(auth_cache.clone()),
     );
     let subject_service = Arc::new(SubjectService::new(subject_repo.clone()));
     let building_service = Arc::new(BuildingService::new(building_repo.clone()));
@@ -239,9 +243,7 @@ async fn main() -> anyhow::Result<()> {
 
     spawn_audit_retention_task(audit_log_repo.clone());
 
-    let auth_cache = Arc::new(AuthUserCache::new());
-
-    let schema = build_schema()
+    let mut schema_builder = build_schema()
         .data(auth_service.clone())
         .data(user_service.clone())
         .data(config_service.clone())
@@ -257,8 +259,11 @@ async fn main() -> anyhow::Result<()> {
         .data(collaboration_service.clone())
         .data(config.clone())
         .data(realtime.clone())
-        .data(auth_cache.clone())
-        .finish();
+        .data(auth_cache.clone());
+    if !config.enable_graphql_playground {
+        schema_builder = schema_builder.disable_introspection();
+    }
+    let schema = schema_builder.finish();
 
     let state = AppState {
         config: config.clone(),
@@ -276,18 +281,29 @@ async fn main() -> anyhow::Result<()> {
 
     let cors = build_cors_layer(&config.cors_origin)?;
 
-    let app = Router::new()
-        .route("/health", get(health_handler))
+    const GRAPHQL_BODY_LIMIT_BYTES: usize = 12 * 1024 * 1024;
+    const UPLOAD_BODY_LIMIT_BYTES: usize = 11 * 1024 * 1024;
+
+    let graphql_routes = Router::new()
         .route("/graphql", post(graphql_handler).get(graphql_playground))
-        .route(
-            "/graphql/ws",
-            get_service(GraphQLSubscription::new(state.schema.clone())),
-        )
+        .layer(RequestBodyLimitLayer::new(GRAPHQL_BODY_LIMIT_BYTES));
+
+    let upload_routes = Router::new()
         .route("/api/academic/upload-schedule", post(upload_schedule))
         .route(
             "/api/academic/upload-schedule/preview",
             post(preview_schedule_upload),
         )
+        .layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT_BYTES));
+
+    let app = Router::new()
+        .route("/health", get(health_handler))
+        .merge(graphql_routes)
+        .route(
+            "/graphql/ws",
+            get_service(GraphQLSubscription::new(state.schema.clone())),
+        )
+        .merge(upload_routes)
         .route("/api/public/schedules", get(public_schedules))
         .layer(Extension(config.clone()))
         .layer(axum::middleware::from_fn(security_headers_middleware))
@@ -322,6 +338,18 @@ async fn security_headers_middleware(
         axum::http::header::REFERRER_POLICY,
         HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
+    headers.insert(
+        axum::http::header::STRICT_TRANSPORT_SECURITY,
+        HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+    );
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'self'; frame-ancestors 'none'"),
+    );
+    headers.insert(
+        axum::http::header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
     response
 }
 
@@ -349,8 +377,11 @@ async fn graphql_handler(
     state.schema.execute(request).await.into()
 }
 
-async fn graphql_playground() -> impl IntoResponse {
-    Html(playground_source(GraphQLPlaygroundConfig::new("/graphql")))
+async fn graphql_playground(Extension(config): Extension<Arc<AppConfig>>) -> impl IntoResponse {
+    if !config.enable_graphql_playground {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Html(playground_source(GraphQLPlaygroundConfig::new("/graphql"))).into_response()
 }
 
 // Checa si la base de datos tiene usuarios. Si no tiene, o si solo tiene un usuario

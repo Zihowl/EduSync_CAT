@@ -114,7 +114,7 @@ fn select_base() -> &'static str {
 #[async_trait]
 impl ScheduleSlotRepository for PgScheduleSlotRepository {
     async fn find_all(&self, filter: ScheduleFilter) -> Result<Vec<ScheduleSlot>, DomainError> {
-        let page = filter.page.unwrap_or(1).max(1) as i64;
+        let page = filter.page.unwrap_or(1).clamp(1, 10_000) as i64;
         let limit = filter.limit.unwrap_or(50).clamp(1, 1000) as i64;
         let offset = (page - 1).saturating_mul(limit);
         let rows = sqlx::query_as::<_, SlotRow>(
@@ -160,7 +160,7 @@ impl ScheduleSlotRepository for PgScheduleSlotRepository {
         &self,
         filter: ScheduleFilter,
     ) -> Result<Vec<DetailedScheduleSlot>, DomainError> {
-        let page = filter.page.unwrap_or(1).max(1) as i64;
+        let page = filter.page.unwrap_or(1).clamp(1, 10_000) as i64;
         let limit = filter.limit.unwrap_or(50).clamp(1, 1000) as i64;
         let offset = (page - 1).saturating_mul(limit);
         let rows = sqlx::query_as::<_, DetailedSlotRow>(

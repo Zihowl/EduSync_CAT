@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_graphql::{Context, Object};
+use uuid::Uuid;
 
 use crate::{
     adapters::{
@@ -17,6 +18,8 @@ use crate::{
 pub struct FileMutation;
 
 const MAX_USER_FILE_CIPHERTEXT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_USER_FILE_NAME_CHARS: usize = 255;
+const MAX_USER_FILES_PER_USER: i64 = 200;
 
 #[Object]
 impl FileMutation {
@@ -28,8 +31,19 @@ impl FileMutation {
         input: UploadFileInput,
     ) -> async_graphql::Result<UserFileType> {
         let user = require_auth(ctx)?;
-        if input.file_uuid.trim().is_empty() {
-            return Err(async_graphql::Error::new("El archivo necesita un identificador"));
+        let file_uuid = input.file_uuid.trim();
+        if Uuid::parse_str(file_uuid).is_err() {
+            return Err(async_graphql::Error::new(
+                "El identificador del archivo debe ser un UUID válido",
+            ));
+        }
+        if input.file_name.chars().count() > MAX_USER_FILE_NAME_CHARS {
+            return Err(async_graphql::Error::new(
+                "El nombre del archivo excede el máximo permitido (255 caracteres)",
+            ));
+        }
+        if input.file_size < 0 || input.file_size > MAX_USER_FILE_CIPHERTEXT_BYTES as i64 {
+            return Err(async_graphql::Error::new("Tamaño de archivo inválido"));
         }
         if input.ciphertext.trim().is_empty() {
             return Err(async_graphql::Error::new("El archivo no puede estar vacío"));
@@ -39,14 +53,30 @@ impl FileMutation {
                 "El archivo excede el tamaño máximo permitido (10 MB)",
             ));
         }
-        let server_file_size = input.ciphertext.len() as i64;
         let repo = ctx.data::<Arc<dyn UserFileRepository>>()?;
+        let existing = repo
+            .find(user.user_id, file_uuid)
+            .await
+            .map_err(to_gql_error)?;
+        if existing.is_none() {
+            let active_count = repo
+                .count_active_for_user(user.user_id)
+                .await
+                .map_err(to_gql_error)?;
+            if active_count >= MAX_USER_FILES_PER_USER {
+                return Err(async_graphql::Error::new(
+                    "Alcanzaste el límite máximo de archivos guardados",
+                ));
+            }
+        }
+        let encrypted_size = input.ciphertext.len() as i64;
         repo.upsert(
             user.user_id,
-            input.file_uuid.trim(),
+            file_uuid,
             &input.ciphertext,
             &input.file_name,
-            server_file_size,
+            input.file_size,
+            encrypted_size,
         )
         .await
         .map(Into::into)
@@ -65,5 +95,98 @@ impl FileMutation {
         repo.soft_delete(user.user_id, file_uuid.trim())
             .await
             .map_err(to_gql_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::auth::middleware::AuthUser;
+    use crate::domain::errors::DomainError;
+    use crate::domain::models::user_file::UserFile;
+    use async_graphql::{EmptySubscription, Object, Request, Schema};
+    use async_trait::async_trait;
+
+    struct DummyQuery;
+    #[Object]
+    impl DummyQuery {
+        async fn ok(&self) -> bool {
+            true
+        }
+    }
+
+    struct StubFileRepo;
+    #[async_trait]
+    impl UserFileRepository for StubFileRepo {
+        async fn upsert(
+            &self,
+            user_id: Uuid,
+            file_uuid: &str,
+            ciphertext: &str,
+            file_name: &str,
+            file_size: i64,
+            encrypted_size: i64,
+        ) -> Result<UserFile, DomainError> {
+            Ok(UserFile {
+                user_id,
+                file_uuid: file_uuid.to_string(),
+                ciphertext: ciphertext.to_string(),
+                file_name: file_name.to_string(),
+                file_size,
+                encrypted_size,
+                updated_at: chrono::Utc::now(),
+                deleted_at: None,
+            })
+        }
+        async fn count_active_for_user(&self, _user_id: Uuid) -> Result<i64, DomainError> {
+            Ok(0)
+        }
+        async fn soft_delete(&self, _user_id: Uuid, _file_uuid: &str) -> Result<bool, DomainError> {
+            Ok(true)
+        }
+        async fn list_for_user(&self, _user_id: Uuid) -> Result<Vec<UserFile>, DomainError> {
+            Ok(vec![])
+        }
+        async fn find(
+            &self,
+            _user_id: Uuid,
+            _file_uuid: &str,
+        ) -> Result<Option<UserFile>, DomainError> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_user_file_validates_uuid_and_computes_encrypted_size() {
+        let repo: Arc<dyn UserFileRepository> = Arc::new(StubFileRepo);
+        let schema = Schema::build(DummyQuery, FileMutation::default(), EmptySubscription)
+            .data(repo)
+            .finish();
+        let user = AuthUser {
+            user_id: Uuid::new_v4(),
+            email: "u@example.com".into(),
+            role: "STUDENT".into(),
+            scope: None,
+            issued_at: 1,
+            token_version: 1,
+        };
+
+        let bad_uuid = Request::new(
+            r#"mutation { uploadUserFile(input: { fileUuid: "not-a-uuid", ciphertext: "AAAA", fileName: "a.pdf", fileSize: 3 }) { fileSize encryptedSize } }"#,
+        )
+        .data(user.clone());
+        let res = schema.execute(bad_uuid).await;
+        assert!(res.errors.iter().any(|e| e.message.contains("UUID válido")));
+
+        let valid_uuid = Uuid::new_v4();
+        let ok_req = Request::new(format!(
+            r#"mutation {{ uploadUserFile(input: {{ fileUuid: "{valid_uuid}", ciphertext: "YWJjZGVm", fileName: "a.pdf", fileSize: 3 }}) {{ fileSize encryptedSize }} }}"#
+        ))
+        .data(user);
+        let res = schema.execute(ok_req).await;
+        assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
+        let json = res.data.into_json().unwrap();
+        assert_eq!(json["uploadUserFile"]["fileSize"], 3);
+        assert_eq!(json["uploadUserFile"]["encryptedSize"], 8);
     }
 }

@@ -5,7 +5,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{domain::models::schedule_slot::ScheduleFilter, AppState};
+use crate::{
+    domain::{errors::DomainError, models::schedule_slot::ScheduleFilter},
+    AppState,
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,7 +82,16 @@ pub async fn public_schedules(
             limit: Some(500),
         })
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.msg()))?;
+        .map_err(|e| match e {
+            DomainError::Internal(detail) => {
+                tracing::error!(error = %detail, "Error interno en public_schedules");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Error interno del servidor".to_string(),
+                )
+            }
+            other => (StatusCode::BAD_REQUEST, other.msg()),
+        })?;
 
     let out = slots
         .into_iter()

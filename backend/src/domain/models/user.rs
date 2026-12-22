@@ -49,6 +49,7 @@ pub struct User {
     pub failed_login_attempts: i32,
     pub lockout_until: Option<DateTime<Utc>>,
     pub tokens_invalid_before: Option<DateTime<Utc>>,
+    pub token_version: i32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

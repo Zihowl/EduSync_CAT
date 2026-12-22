@@ -79,3 +79,19 @@ pub fn build_schema(
     .limit_depth(12)
     .limit_complexity(200)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_gql_error_redacts_internal_details() {
+        let err = to_gql_error(DomainError::Internal(
+            "password authentication failed for user postgres".into(),
+        ));
+        assert_eq!(err.message, "Error interno del servidor");
+
+        let bad = to_gql_error(DomainError::BadRequest("Campo inválido".into()));
+        assert_eq!(bad.message, "Campo inválido");
+    }
+}

@@ -160,13 +160,17 @@ impl AuthMutation {
         input: CompletePasswordResetInput,
     ) -> async_graphql::Result<bool> {
         let svc = ctx.data::<Arc<AuthService>>()?;
-        svc.complete_password_reset(
-            &input.verification_token,
-            &input.new_password,
-            &input.new_password_confirmation,
-        )
-        .await
-        .map_err(to_gql_error)?;
+        let user_id = svc
+            .complete_password_reset(
+                &input.verification_token,
+                &input.new_password,
+                &input.new_password_confirmation,
+            )
+            .await
+            .map_err(to_gql_error)?;
+        if let Ok(cache) = ctx.data::<Arc<AuthUserCache>>() {
+            cache.invalidate(&user_id).await;
+        }
         Ok(true)
     }
 

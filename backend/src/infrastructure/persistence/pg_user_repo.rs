@@ -11,7 +11,7 @@ use crate::domain::{
 };
 
 /// Lista de columnas compartida por todos los `SELECT`/`RETURNING` de usuarios.
-const USER_COLUMNS: &str = "id, email, username, full_name, password_hash, role::text AS role, is_active, is_temp_password, failed_login_attempts, lockout_until, tokens_invalid_before, created_at, updated_at";
+const USER_COLUMNS: &str = "id, email, username, full_name, password_hash, role::text AS role, is_active, is_temp_password, failed_login_attempts, lockout_until, tokens_invalid_before, token_version, created_at, updated_at";
 
 #[derive(Clone)]
 pub struct PgUserRepository {
@@ -37,6 +37,7 @@ struct UserRow {
     failed_login_attempts: i32,
     lockout_until: Option<DateTime<Utc>>,
     tokens_invalid_before: Option<DateTime<Utc>>,
+    token_version: i32,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -55,6 +56,7 @@ impl From<UserRow> for User {
             failed_login_attempts: v.failed_login_attempts,
             lockout_until: v.lockout_until,
             tokens_invalid_before: v.tokens_invalid_before,
+            token_version: v.token_version,
             created_at: v.created_at,
             updated_at: v.updated_at,
         }
@@ -238,6 +240,7 @@ impl UserRepository for PgUserRepository {
              SET is_active = $2,
                  failed_login_attempts = 0,
                  lockout_until = NULL,
+                 token_version = token_version + 1,
                  updated_at = NOW()
              WHERE id = $1
              RETURNING {USER_COLUMNS}"
@@ -267,6 +270,7 @@ impl UserRepository for PgUserRepository {
                  failed_login_attempts = 0,
                  lockout_until = NULL,
                  tokens_invalid_before = NOW(),
+                 token_version = token_version + 1,
                  updated_at = NOW()
              WHERE id = $1
              RETURNING {USER_COLUMNS}"
@@ -300,6 +304,7 @@ impl UserRepository for PgUserRepository {
         let row = sqlx::query_as::<_, UserRow>(&format!(
             "UPDATE users
              SET role = $2::user_role,
+                 token_version = token_version + 1,
                  updated_at = NOW()
              WHERE id = $1
              RETURNING {USER_COLUMNS}"

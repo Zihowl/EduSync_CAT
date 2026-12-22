@@ -50,6 +50,13 @@ pub struct Claims {
     /// mantener compatibilidad con tokens previos a este campo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// Versión de sesión del usuario (`users.token_version`) para revocación exacta.
+    #[serde(default = "default_token_version")]
+    pub tv: i32,
+}
+
+fn default_token_version() -> i32 {
+    1
 }
 
 /// Alcance del token de un solo propósito que permite únicamente la mutation
@@ -448,7 +455,7 @@ impl AuthService {
         verification_token: &str,
         new_password: &str,
         new_password_confirmation: &str,
-    ) -> Result<(), DomainError> {
+    ) -> Result<uuid::Uuid, DomainError> {
         let reset_repo = self.password_reset_repo.as_ref().ok_or_else(|| {
             DomainError::Internal(
                 "Restablecimiento no disponible: dependencias no configuradas".into(),
@@ -522,7 +529,7 @@ impl AuthService {
             .await?;
         reset_repo.delete(entry.id).await.ok();
 
-        Ok(())
+        Ok(user.id)
     }
 
     pub async fn validate_user(&self, email: &str, password: &str) -> Result<User, DomainError> {
@@ -652,6 +659,7 @@ impl AuthService {
             exp,
             iat: now.timestamp(),
             scope,
+            tv: user.token_version,
         };
 
         let token = encode(
@@ -978,6 +986,7 @@ mod tests {
             failed_login_attempts: 0,
             lockout_until: None,
             tokens_invalid_before: None,
+            token_version: 1,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -1250,6 +1259,7 @@ mod tests {
             exp: (Utc::now() + Duration::seconds(3600)).timestamp(),
             iat: Utc::now().timestamp(),
             scope: None,
+            tv: 1,
         };
         let token =
             crate::adapters::auth::jwt::encode_jwt(&claims, "secret").expect("JWT debe generarse");
@@ -1278,6 +1288,7 @@ mod tests {
             db_max_connections: 50,
             db_min_connections: 5,
             db_test_before_acquire: false,
+            enable_graphql_playground: false,
         };
 
         let auth_user =
