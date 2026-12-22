@@ -93,8 +93,13 @@ impl FileMutation {
         file_uuid: String,
     ) -> async_graphql::Result<bool> {
         let user = require_auth(ctx)?;
+        let file_uuid = Uuid::parse_str(file_uuid.trim())
+            .map(|u| u.to_string())
+            .map_err(|_| {
+                async_graphql::Error::new("El identificador del archivo debe ser un UUID válido")
+            })?;
         let repo = ctx.data::<Arc<dyn UserFileRepository>>()?;
-        repo.soft_delete(user.user_id, file_uuid.trim())
+        repo.soft_delete(user.user_id, &file_uuid)
             .await
             .map_err(to_gql_error)
     }

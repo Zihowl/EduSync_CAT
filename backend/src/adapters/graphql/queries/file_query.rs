@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_graphql::{Context, Object};
+use uuid::Uuid;
 
 use crate::{
     adapters::{
@@ -38,8 +39,13 @@ impl FileQuery {
         file_uuid: String,
     ) -> async_graphql::Result<Option<UserFileType>> {
         let user = require_auth(ctx)?;
+        let file_uuid = Uuid::parse_str(file_uuid.trim())
+            .map(|u| u.to_string())
+            .map_err(|_| {
+                async_graphql::Error::new("El identificador del archivo debe ser un UUID válido")
+            })?;
         let repo = ctx.data::<Arc<dyn UserFileRepository>>()?;
-        repo.find(user.user_id, file_uuid.trim())
+        repo.find(user.user_id, &file_uuid)
             .await
             .map(|v| v.map(Into::into))
             .map_err(to_gql_error)

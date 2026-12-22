@@ -306,7 +306,10 @@ async fn main() -> anyhow::Result<()> {
         .merge(upload_routes)
         .route("/api/public/schedules", get(public_schedules))
         .layer(Extension(config.clone()))
-        .layer(axum::middleware::from_fn(security_headers_middleware))
+        .layer(axum::middleware::from_fn_with_state(
+            config.clone(),
+            security_headers_middleware,
+        ))
         .layer(cors)
         .layer(CompressionLayer::new())
         .with_state(state);
@@ -321,15 +324,13 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn security_headers_middleware(
+    State(config): State<Arc<AppConfig>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let is_playground_request = req.method() == axum::http::Method::GET
         && req.uri().path() == "/graphql"
-        && req
-            .extensions()
-            .get::<Arc<AppConfig>>()
-            .is_some_and(|c| c.enable_graphql_playground);
+        && config.enable_graphql_playground;
 
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
@@ -554,4 +555,97 @@ fn spawn_audit_retention_task(audit_repo: Arc<dyn AuditLogRepository>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_config(enable_graphql_playground: bool) -> Arc<AppConfig> {
+        Arc::new(AppConfig {
+            app_host: "127.0.0.1".into(),
+            app_port: 3000,
+            database_url: String::new(),
+            jwt_secret: "test".into(),
+            jwt_expires_in_secs: 3600,
+            cors_origin: "*".into(),
+            brevo_api_key: String::new(),
+            brevo_sender_email: String::new(),
+            brevo_sender_name: String::new(),
+            genesis_super_admin_email: String::new(),
+            genesis_super_admin_password: String::new(),
+            genesis_super_admin_name: String::new(),
+            fcm_service_account_path: String::new(),
+            fcm_project_id: String::new(),
+            db_max_connections: 1,
+            db_min_connections: 1,
+            db_test_before_acquire: false,
+            enable_graphql_playground,
+        })
+    }
+
+    async fn spawn_test_router(config: Arc<AppConfig>) -> String {
+        let app = Router::new()
+            .route(
+                "/graphql",
+                get(graphql_playground).post(|| async { StatusCode::OK }),
+            )
+            .layer(Extension(config.clone()))
+            .layer(axum::middleware::from_fn_with_state(
+                config,
+                security_headers_middleware,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn playground_csp_applies_only_when_enabled_on_get_graphql() {
+        let client = reqwest::Client::new();
+
+        // Flag encendido: GET /graphql usa CSP relajada, POST /graphql usa CSP estricta
+        let base_on = spawn_test_router(make_config(true)).await;
+        let get_res = client.get(format!("{base_on}/graphql")).send().await.unwrap();
+        assert_eq!(get_res.status(), reqwest::StatusCode::OK);
+        let get_csp = get_res
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(get_csp.contains("cdn.jsdelivr.net"));
+
+        let post_res = client
+            .post(format!("{base_on}/graphql"))
+            .send()
+            .await
+            .unwrap();
+        let post_csp = post_res
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(post_csp, "default-src 'self'; frame-ancestors 'none'");
+
+        // Flag apagado: GET /graphql devuelve 404 con CSP estricta
+        let base_off = spawn_test_router(make_config(false)).await;
+        let off_res = client
+            .get(format!("{base_off}/graphql"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(off_res.status(), reqwest::StatusCode::NOT_FOUND);
+        let off_csp = off_res
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(off_csp, "default-src 'self'; frame-ancestors 'none'");
+    }
 }
